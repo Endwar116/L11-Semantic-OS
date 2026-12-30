@@ -1,0 +1,265 @@
+"""SIC-JS 4.1 (SICJS-4.1-FR-002 frozen) hash-chained ledger for L11 Semantic OS.
+
+Delegates all schema checks, canonicalization (SICJS-C14N-1), hashing, and
+fail-closed chain verification to the verbatim frozen `sicjs41_vendor` module
+(schema sha256: 23c15b4c758a1c48d1631e2c4c499b822ef2a3905fb67b00ea64d32f2ac56ca7).
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import os
+import re
+from typing import Any, Dict, List, Optional
+
+from . import sicjs41_vendor as _sicjs
+from .models import RunContext, RunStatus
+
+_TASK_ID_RE = re.compile(r"^(?:[A-Z]+-)?[A-Z]{1,2}-[1-9][0-9]{0,2}$")
+_EXT_ID_RE = re.compile(r"^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+/[a-z][a-z0-9-]*$")
+
+
+def _normalize_task_id(raw_id: Optional[str], fallback_seq: int) -> str:
+    if raw_id and _TASK_ID_RE.match(raw_id):
+        return raw_id
+    serial = max(1, min(fallback_seq, 999))
+    return f"LOS-RN-{serial}"
+
+
+def _ordered_packet(packet: Dict[str, Any]) -> Dict[str, Any]:
+    """Maintain canonical SIC-JS 4.1 top-level key order."""
+    ordered: Dict[str, Any] = {}
+    for key in _sicjs.TOP_ORDER:
+        if key in packet:
+            ordered[key] = packet[key]
+    for key, val in packet.items():
+        if key not in ordered:
+            ordered[key] = val
+    return ordered
+
+
+class SICJSChainLedger:
+    """Append-only, fail-closed SIC-JS 4.1 hash-chained ledger."""
+
+    def __init__(
+        self,
+        log_path: str,
+        *,
+        agent_name: str = "L11Runtime",
+        model_name: str = "l11-semantic-os",
+        identity_ref: Optional[str] = None,
+        context_label: str = "l11-semantic-os",
+        tz_hours: int = 8,
+        require_approval_prefix: Optional[str] = None,
+    ) -> None:
+        self.log_path = log_path
+        self.agent_name = agent_name
+        self.model_name = model_name
+        self.identity_ref = identity_ref or f"agent://l11/{agent_name}"
+        self.context_label = context_label
+        self.tz_hours = tz_hours
+        self.require_approval_prefix = require_approval_prefix
+        # Verify frozen embedded schema at construction time (fail-closed)
+        _sicjs.schema_bytes()
+        parent = os.path.dirname(os.path.abspath(log_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+    @property
+    def schema_sha256(self) -> str:
+        return _sicjs.SCHEMA_SHA256
+
+    @property
+    def issuance_id(self) -> str:
+        return _sicjs.ISSUANCE
+
+    def read_entries(self) -> List[Dict[str, Any]]:
+        return _sicjs.read_log(self.log_path)
+
+    def verify(self) -> Dict[str, Any]:
+        """Verify frozen schema hash, envelope hash chain, packet schema, and history."""
+        return _sicjs.verify_log(self.log_path)
+
+    def record_run(
+        self,
+        ctx: RunContext,
+        status: RunStatus,
+        output_text: str,
+        *,
+        attached_plugins: Optional[List[str]] = None,
+        approval_refs: Optional[List[str]] = None,
+        external_verifier_refs: Optional[List[str]] = None,
+        evidence_refs: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Build a valid SIC-JS 4.1 packet for an L11 run and append it fail-closed.
+
+        Enforces A-004 (No Sole Self-Certification): `task.status` is NEVER set to
+        `"completed"` unless both an independent external verifier (different from
+        `self.identity_ref`) and at least one explicit approval reference exist.
+        """
+        rows = self.read_entries()
+        next_round = (rows[-1]["packet"]["round"] + 1) if rows else 1
+        upstream = rows[-1]["hash"][7:23] if rows else None
+        ts = _sicjs.now_iso(self.tz_hours)
+
+        task_id = _normalize_task_id(ctx.request.task_id, next_round)
+        # Preserve created_round if continuing the same task_id
+        created_round = next_round
+        prev_status = None
+        for row in rows:
+            t = row["packet"].get("task")
+            if isinstance(t, dict) and t.get("id") == task_id:
+                created_round = t.get("created_round", created_round)
+                prev_status = t.get("status")
+
+        priority = ctx.request.task_priority if ctx.request.task_priority in ("P0", "P1", "P2") else "P1"
+
+        # Determine legal task.status (never self-certify completed!)
+        approvals = list(approval_refs or [])
+        verifiers = list(external_verifier_refs or [])
+        evidences = list(evidence_refs or [])
+
+        output_digest = "sha256:" + hashlib.sha256(output_text.encode("utf-8")).hexdigest()
+        has_independent_verifier = any(v != self.identity_ref for v in verifiers)
+        can_complete = (
+            status == RunStatus.DELIVERED
+            and has_independent_verifier
+            and bool(approvals)
+            and bool(evidences)
+        )
+
+        if prev_status in ("completed", "dismissed"):
+            # Terminal states cannot reopen; mint a fresh task id if caller reused one
+            task_id = _normalize_task_id(None, next_round)
+            created_round = next_round
+            task_status = "completed" if can_complete else "in_progress"
+        elif can_complete:
+            task_status = "completed"
+        else:
+            task_status = "in_progress"
+
+        # Build extensions list cleanly
+        extensions: List[Dict[str, Any]] = [
+            {
+                "id": "org.sic-sit/l11-runtime",
+                "version": "1.0.0",
+                "required": False,
+                "schema_ref": None,
+                "depends_on": [],
+            }
+        ]
+        for pname in attached_plugins or []:
+            slug = re.sub(r"[^a-z0-9-]", "-", pname.lower()).strip("-") or "plugin"
+            ext_id = f"org.sic-sit/{slug}"
+            if _EXT_ID_RE.match(ext_id) and all(e["id"] != ext_id for e in extensions):
+                extensions.append(
+                    {
+                        "id": ext_id,
+                        "version": "1.0.0",
+                        "required": False,
+                        "schema_ref": None,
+                        "depends_on": ["org.sic-sit/l11-runtime"],
+                    }
+                )
+
+        # Build assurance only when evidence/verification exists or task completes
+        assurance: Optional[Dict[str, Any]] = None
+        if evidences or verifiers or approvals or ctx.gate_decisions:
+            if can_complete:
+                v_status = "verified"
+            elif status in (RunStatus.REJECTED, RunStatus.LOCKDOWN, RunStatus.ESCALATED):
+                v_status = "rejected"
+            elif status == RunStatus.HELD:
+                v_status = "indeterminate"
+            elif verifiers:
+                v_status = "pending"
+            else:
+                v_status = "unverified"
+
+            assurance = {
+                "evidence_refs": sorted(set(evidences or [output_digest])),
+                "approval_refs": sorted(set(approvals)),
+                "verifier_refs": sorted(set(verifiers)),
+                "integrity_refs": [output_digest],
+                "verification_status": v_status,
+                "attestation_level": "independently_verified" if has_independent_verifier else "chained",
+            }
+
+        pending: List[str] = []
+        if status == RunStatus.DELIVERED and not can_complete:
+            pending.append("Awaiting external approval to mark task completed (SIC-JS 4.1 A-004)")
+        elif status != RunStatus.DELIVERED:
+            pending.append(f"Resolve {status.value} before delivery")
+
+        explicit_goal = (
+            ctx.intent.explicit_vector
+            if ctx.intent and ctx.intent.explicit_vector
+            else ctx.request.message[:160]
+        )
+        model_used = (
+            ctx.response.model
+            if ctx.response is not None
+            else self.model_name
+        )
+
+        packet: Dict[str, Any] = {
+            "sic_version": "4.1",
+            "governance": copy.deepcopy(_sicjs.GOVERNANCE),
+            "task": {
+                "id": task_id,
+                "title": explicit_goal[:120] or task_id,
+                "deliverable": f"L11 {ctx.route.value} response ({status.value})",
+                "status": task_status,
+                "created_round": created_round,
+                "owner": self.agent_name,
+                "priority": priority,
+                "time_horizon": "short",
+            },
+            "round": next_round,
+            "entity": {
+                "name": self.agent_name,
+                "model": model_used,
+                "origin": "runtime",
+                "created_at": ts,
+                "identity_ref": self.identity_ref,
+            },
+            "state": {
+                "context": self.context_label,
+                "current_action": f"route={ctx.route.value} status={status.value} attempts={ctx.attempt}",
+                "pending": pending,
+                "tone": "audit",
+            },
+            "relation": {
+                "user": ctx.request.user or "user",
+                "anchor_memory": None,
+                "linked_entities": list(attached_plugins or []),
+                "upstream": upstream,
+                "links": [],
+            },
+            "event": {
+                "timestamp": ts,
+                "description": (
+                    f"L11 run {ctx.request.request_id} finished with status={status.value} "
+                    f"via route={ctx.route.value} (attempts={ctx.attempt})"
+                ),
+                "trigger": "user_instruction" if next_round == 1 else "milestone",
+            },
+            "intent": {
+                "user_intent": ctx.request.message,
+                "system_intent": "governed SIC-JS 4.1 state",
+                "core_question": explicit_goal or ctx.request.message[:160],
+            },
+            "extensions": extensions,
+        }
+        if assurance is not None:
+            packet["assurance"] = assurance
+
+        ordered = _ordered_packet(packet)
+        receipt = _sicjs.append_packet(
+            self.log_path,
+            ordered,
+            require_approval_prefix=self.require_approval_prefix,
+        )
+        receipt["packet"] = ordered
+        return receipt

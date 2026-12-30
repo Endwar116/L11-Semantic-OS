@@ -1,0 +1,115 @@
+"""Tests for SIC-JS 4.1 (SICJS-4.1-FR-002 frozen) hash-chained ledger in L11."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+
+from l11 import (
+    L11Runtime,
+    RunRequest,
+    RunStatus,
+    SICJSChainLedger,
+)
+
+
+class TestSICJS41Chain(unittest.TestCase):
+    def test_multi_run_hash_chain_and_frozen_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "l11_chain.jsonl")
+            rt = L11Runtime.create_default_mock(chain_log_path=log_path)
+
+            r1 = rt.run(RunRequest(message="What is 2 + 2?", task_id="LOS-AB-1", user="Endwar116"))
+            r2 = rt.run(
+                RunRequest(
+                    message="Design a 3-year enterprise AI governance architecture with compliance roadmap and risk boundaries.",
+                    task_id="LOS-AB-1",
+                    user="Endwar116",
+                )
+            )
+            r3 = rt.run(RunRequest(message="🔥💀☠️🚫⚠️❌🛑🔒", interface_type="internal", user="Endwar116"))
+
+            self.assertTrue(r1.chain_receipt["written"])
+            self.assertTrue(r2.chain_receipt["written"])
+            self.assertTrue(r3.chain_receipt["written"])
+            self.assertEqual(r1.chain_receipt["seq"], 1)
+            self.assertEqual(r2.chain_receipt["seq"], 2)
+            self.assertEqual(r3.chain_receipt["seq"], 3)
+
+            # Verify upstream linkage (first 16 hex chars of previous envelope hash)
+            h1 = r1.chain_receipt["hash"]
+            h2 = r2.chain_receipt["hash"]
+            self.assertIsNone(r1.chain_receipt["packet"]["relation"]["upstream"])
+            self.assertEqual(r2.chain_receipt["packet"]["relation"]["upstream"], h1[7:23])
+            self.assertEqual(r3.chain_receipt["packet"]["relation"]["upstream"], h2[7:23])
+
+            # Verify verbatim user_intent preserved
+            self.assertEqual(r1.chain_receipt["packet"]["intent"]["user_intent"], "What is 2 + 2?")
+
+            # Anti-self-certification (A-004): standalone L11 must NEVER claim completed
+            self.assertEqual(r1.chain_receipt["packet"]["task"]["status"], "in_progress")
+            self.assertEqual(r2.chain_receipt["packet"]["task"]["status"], "in_progress")
+
+            # Verify full chain via frozen verifier
+            verification = rt.chain_ledger.verify()
+            self.assertTrue(verification["pass"], verification)
+            self.assertEqual(verification["entries"], 3)
+            self.assertEqual(
+                rt.chain_ledger.schema_sha256,
+                "23c15b4c758a1c48d1631e2c4c499b822ef2a3905fb67b00ea64d32f2ac56ca7",
+            )
+
+    def test_tamper_detection_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "tamper.jsonl")
+            rt = L11Runtime.create_default_mock(chain_log_path=log_path)
+            rt.run("First message")
+            rt.run("Second message")
+            self.assertTrue(rt.chain_ledger.verify()["pass"])
+
+            # Mutate one character inside entry 1 without updating hash
+            with open(log_path, encoding="utf-8") as fh:
+                lines = fh.readlines()
+            row0 = json.loads(lines[0])
+            row0["packet"]["state"]["current_action"] = "TAMPERED"
+            lines[0] = json.dumps(row0, ensure_ascii=False) + "\n"
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.writelines(lines)
+
+            ver = rt.chain_ledger.verify()
+            self.assertFalse(ver["pass"])
+            self.assertTrue(any("chain broken" in e for e in ver["errors"]))
+
+    def test_completed_allowed_only_with_independent_verifier_and_approval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "approval.jsonl")
+            ledger = SICJSChainLedger(log_path, agent_name="L11Runtime")
+            rt = L11Runtime.create_default_mock()
+            rt.chain_ledger = ledger
+
+            # Simulate an external plugin setting independent verifier + user approval
+            from l11.hooks import L11Plugin
+            from l11.models import GateDecision, RunContext
+
+            class ApprovedExternalVerifier(L11Plugin):
+                name = "ext_verifier"
+
+                def on_post_execute(self, ctx: RunContext) -> GateDecision:
+                    ctx.plugin_state["verifier_refs"] = ["reviewer://anthropic/claude-3.5"]
+                    ctx.plugin_state["approval_refs"] = ["user://Endwar116/approved-1"]
+                    ctx.plugin_state["evidence_refs"] = ["evidence://test-pass-1"]
+                    return GateDecision(plugin=self.name, action="ALLOW", reason="verified")
+
+            rt.attach(ApprovedExternalVerifier())
+            res = rt.run(RunRequest(message="Verify completion governance", task_id="LOS-OK-1"))
+            self.assertEqual(res.status, RunStatus.DELIVERED)
+            self.assertTrue(res.chain_receipt["written"], res.chain_receipt)
+            self.assertEqual(res.chain_receipt["packet"]["task"]["status"], "completed")
+            self.assertEqual(res.chain_receipt["packet"]["assurance"]["verification_status"], "verified")
+            self.assertTrue(ledger.verify()["pass"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,357 @@
+"""Standalone L11 Semantic OS Runtime Orchestrator (zero n8n, stdlib-only).
+
+Runs 100% independently without BRSCP, and supports clean runtime composition
+(`attach` / `detach`) with BRSCP or any custom `L11Plugin`.
+"""
+
+from __future__ import annotations
+
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Union
+
+from .council import CouncilMember, DEFAULT_ROLE_PROMPTS, MultiModelCouncil
+from .encoding_gate import check_encoding
+from .hooks import L11Plugin
+from .intent import IntentParser
+from .models import (
+    GateDecision,
+    RouteMode,
+    RunContext,
+    RunRequest,
+    RunResult,
+    RunStatus,
+    SafetyLevel,
+)
+from .providers import BaseProvider, MockProvider
+from .sic_kernel import SICConfig, SICKernel
+from .sicjs_chain import SICJSChainLedger
+
+
+@dataclass
+class L11Config:
+    """Configuration for L11Runtime."""
+
+    density_threshold: float = 0.80
+    max_revisions: int = 2
+    fast_system_prompt: str = (
+        "You are the L11 Standard Response Unit. Provide a concise, accurate response."
+    )
+    sic_config: Optional[SICConfig] = None
+
+
+class L11Runtime:
+    """Pure-Python L11 Semantic OS runtime with pluggable governance hooks."""
+
+    def __init__(
+        self,
+        *,
+        fast_provider: Optional[BaseProvider] = None,
+        council: Optional[MultiModelCouncil] = None,
+        intent_parser: Optional[IntentParser] = None,
+        sic_kernel: Optional[SICKernel] = None,
+        chain_ledger: Optional[SICJSChainLedger] = None,
+        plugins: Optional[List[L11Plugin]] = None,
+        config: Optional[L11Config] = None,
+    ) -> None:
+        self.config = config or L11Config()
+        self.fast_provider = fast_provider or MockProvider(model="l11-fast-mock", family="mock-fast")
+        self.council = council
+        self.intent_parser = intent_parser or IntentParser(
+            density_threshold=self.config.density_threshold,
+        )
+        self.sic_kernel = sic_kernel or SICKernel(self.config.sic_config)
+        self.chain_ledger = chain_ledger
+        self._plugins: List[L11Plugin] = []
+        for plugin in plugins or []:
+            self.attach(plugin)
+
+    @classmethod
+    def create_default_mock(
+        cls,
+        *,
+        chain_log_path: Optional[str] = None,
+        density_threshold: float = 0.80,
+    ) -> "L11Runtime":
+        """Convenience factory for offline testing / demos with heterogeneous mock council."""
+        fast = MockProvider(model="gpt-4o-mini-mock", family="openai")
+        members = [
+            CouncilMember("structure", DEFAULT_ROLE_PROMPTS["structure"], MockProvider(model="gpt-4o-mock", family="openai")),
+            CouncilMember("narrative", DEFAULT_ROLE_PROMPTS["narrative"], MockProvider(model="claude-3.5-mock", family="anthropic")),
+            CouncilMember("information", DEFAULT_ROLE_PROMPTS["information"], MockProvider(model="gemini-2.0-mock", family="google")),
+        ]
+        council = MultiModelCouncil(
+            members=members,
+            convergence_provider=MockProvider(model="gpt-4o-convergence-mock", family="openai"),
+        )
+        ledger = SICJSChainLedger(chain_log_path) if chain_log_path else None
+        return cls(
+            fast_provider=fast,
+            council=council,
+            chain_ledger=ledger,
+            config=L11Config(density_threshold=density_threshold),
+        )
+
+    # ── Pluggable Attach / Detach ("拆合") ───────────────────────────────────
+
+    def attach(self, plugin: L11Plugin) -> "L11Runtime":
+        """Attach a plugin (replaces existing plugin with the same name)."""
+        self.detach(plugin.name)
+        self._plugins.append(plugin)
+        return self
+
+    def detach(self, name: str) -> bool:
+        """Detach a plugin by name. Returns True if removed."""
+        before = len(self._plugins)
+        self._plugins = [p for p in self._plugins if p.name != name]
+        return len(self._plugins) < before
+
+    def list_plugins(self) -> List[str]:
+        return [p.name for p in self._plugins]
+
+    def get_plugin(self, name: str) -> Optional[L11Plugin]:
+        for p in self._plugins:
+            if p.name == name:
+                return p
+        return None
+
+    # ── Pipeline Execution ───────────────────────────────────────────────────
+
+    def run(self, request: Union[str, RunRequest]) -> RunResult:
+        t0 = time.perf_counter()
+        req = RunRequest(message=request) if isinstance(request, str) else request
+        if not req.request_id:
+            req.request_id = f"l11-{uuid.uuid4().hex[:12]}"
+
+        ctx = RunContext(request=req)
+
+        # Stage 1: Pre-Entropy Encoding Gate + SIC Kernel Circuit Breaker
+        ctx.encoding = check_encoding(req.message)
+        ctx.circuit_breaker = self.sic_kernel.check_circuit_breaker(
+            req.message,
+            interface_type=req.interface_type,
+        )
+        ctx.entropy = self.sic_kernel.calculate_entropy(
+            req.message,
+            interface_type=req.interface_type,
+        ) if not ctx.encoding.unmeasurable else None
+        ctx.add_trace(
+            "sic_kernel",
+            "blocked" if ctx.circuit_breaker.blocked else "passed",
+            safety_level=ctx.circuit_breaker.safety_level.value,
+            encoding_reason=ctx.encoding.reason_code,
+        )
+
+        if ctx.circuit_breaker.blocked:
+            ctx.route = RouteMode.BLOCKED
+            status = (
+                RunStatus.LOCKDOWN
+                if (
+                    req.interface_type == "internal"
+                    or ctx.circuit_breaker.safety_level == SafetyLevel.FAILSAFE_LOCKDOWN
+                    and ctx.circuit_breaker.incident_id is not None
+                )
+                else RunStatus.REJECTED
+            )
+            esc_payload = self._format_escalation(
+                ctx,
+                ctx.circuit_breaker.reason,
+                {"circuit_breaker": ctx.circuit_breaker.payload or {"message": ctx.circuit_breaker.message}},
+            )
+            return self._finalize(ctx, status, ctx.circuit_breaker.message, t0, escalation_payload=esc_payload)
+
+        # Stage 2: L11 Pre-Intent Extraction (Layer -1)
+        ctx.intent = self.intent_parser.parse(req.message)
+        ctx.add_trace(
+            "intent_parser",
+            "ok",
+            density=ctx.intent.intent_density,
+            requires_council=ctx.intent.requires_council,
+            mode=ctx.intent.parser_mode,
+        )
+
+        # Stage 3: Pre-Route Plugin Hooks (e.g. BRSCP Risk Tiering & ISAG-1)
+        for plugin in self._plugins:
+            decision = plugin.on_pre_route(ctx)
+            if decision is not None:
+                ctx.gate_decisions.append(decision)
+                ctx.add_trace(f"pre_route:{plugin.name}", decision.action, reason=decision.reason)
+                if decision.action in ("ESCALATE", "HOLD", "REJECT", "LOCKDOWN"):
+                    ctx.route = RouteMode.BLOCKED
+                    status = self._decision_to_status(decision.action)
+                    esc = self._format_escalation(ctx, decision.reason, decision.details)
+                    return self._finalize(ctx, status, decision.reason, t0, escalation_payload=esc)
+
+        # Stage 4: Gravity Gate (Density Check -> Fast vs Multi-Model Council)
+        use_council = (
+            self.council is not None
+            and (
+                ctx.intent.requires_council
+                or ctx.intent.intent_density > self.config.density_threshold
+            )
+        )
+        ctx.route = RouteMode.COUNCIL if use_council else RouteMode.FAST
+        ctx.add_trace("gravity_gate", ctx.route.value, density=ctx.intent.intent_density)
+
+        # Stage 5 & 6: Execute + Post-Execute Verification (bounded revision loop)
+        max_attempts = 1 + max(0, self.config.max_revisions)
+        revision_note = ""
+
+        for attempt in range(1, max_attempts + 1):
+            ctx.attempt = attempt
+
+            base_prompt = req.message
+            if revision_note:
+                base_prompt = (
+                    f"{req.message}\n\n"
+                    f"[REVISION REQUIRED — Attempt {attempt}]\n"
+                    f"{revision_note}"
+                )
+
+            prompt = base_prompt
+            for plugin in self._plugins:
+                prompt = plugin.on_build_prompt(ctx, prompt)
+            ctx.active_prompt = prompt
+
+            # Execute via Council or Fast Path
+            if ctx.route == RouteMode.COUNCIL and self.council is not None:
+                # Keep protocol instructions appended at the very end for Convergence too
+                protocol_suffix = ""
+                if len(prompt) > len(base_prompt) and prompt.startswith(base_prompt):
+                    protocol_suffix = prompt[len(base_prompt):].lstrip("-\n ")
+                ctx.council = self.council.execute(
+                    prompt=prompt,
+                    intent=ctx.intent,
+                    convergence_suffix=protocol_suffix,
+                )
+                ctx.response = ctx.council.synthesized
+            else:
+                ctx.response = self.fast_provider.generate(
+                    prompt,
+                    system=self.config.fast_system_prompt,
+                )
+
+            ctx.add_trace(
+                "execute",
+                "ok",
+                route=ctx.route.value,
+                model=ctx.response.model,
+                family=ctx.response.family,
+                tokens=ctx.response.total_tokens,
+            )
+
+            # Run Post-Execute Plugins (intersection semantics: ALL must allow)
+            decisions: List[GateDecision] = []
+            for plugin in self._plugins:
+                dec = plugin.on_post_execute(ctx)
+                if dec is not None:
+                    decisions.append(dec)
+                    ctx.gate_decisions.append(dec)
+                    ctx.add_trace(f"post_execute:{plugin.name}", dec.action, reason=dec.reason)
+
+            blocking = [d for d in decisions if d.action in ("ESCALATE", "HOLD", "REJECT", "LOCKDOWN")]
+            if blocking:
+                first = blocking[0]
+                status = self._decision_to_status(first.action)
+                esc = self._format_escalation(ctx, first.reason, first.details)
+                return self._finalize(ctx, status, ctx.response.text, t0, escalation_payload=esc)
+
+            revisions = [d for d in decisions if d.action == "REVISE"]
+            if revisions:
+                if attempt < max_attempts:
+                    revision_note = "\n".join(
+                        d.revision_instructions or d.reason for d in revisions
+                    )
+                    continue
+                esc = self._format_escalation(
+                    ctx,
+                    f"Revision budget exhausted after {attempt} attempts: {revisions[0].reason}",
+                    {"decisions": [d.details for d in revisions]},
+                )
+                return self._finalize(
+                    ctx,
+                    RunStatus.REVISION_EXHAUSTED,
+                    ctx.response.text,
+                    t0,
+                    escalation_payload=esc,
+                )
+
+            # All plugins allowed (or standalone mode with no plugins)
+            return self._finalize(ctx, RunStatus.DELIVERED, ctx.response.text, t0)
+
+        # Unreachable defensive fallback
+        return self._finalize(ctx, RunStatus.ESCALATED, "", t0)
+
+    def _decision_to_status(self, action: str) -> RunStatus:
+        return {
+            "ESCALATE": RunStatus.ESCALATED,
+            "HOLD": RunStatus.HELD,
+            "REJECT": RunStatus.REJECTED,
+            "LOCKDOWN": RunStatus.LOCKDOWN,
+        }.get(action, RunStatus.ESCALATED)
+
+    def _format_escalation(
+        self,
+        ctx: RunContext,
+        reason: str,
+        details: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        for plugin in self._plugins:
+            formatted = plugin.on_escalate(ctx, reason, details)
+            if formatted is not None:
+                return formatted
+        return {
+            "status": "escalation_required",
+            "request_id": ctx.request.request_id,
+            "reason": reason,
+            "details": details,
+        }
+
+    def _finalize(
+        self,
+        ctx: RunContext,
+        status: RunStatus,
+        output: str,
+        t0: float,
+        *,
+        escalation_payload: Optional[Dict[str, Any]] = None,
+    ) -> RunResult:
+        chain_receipt = None
+        if self.chain_ledger is not None:
+            verifiers = list(ctx.plugin_state.get("verifier_refs") or [])
+            approvals = list(ctx.plugin_state.get("approval_refs") or [])
+            evidences = list(ctx.plugin_state.get("evidence_refs") or [])
+            chain_receipt = self.chain_ledger.record_run(
+                ctx,
+                status,
+                output,
+                attached_plugins=self.list_plugins(),
+                approval_refs=approvals,
+                external_verifier_refs=verifiers,
+                evidence_refs=evidences,
+            )
+            ctx.add_trace(
+                "sicjs41_chain",
+                "written" if chain_receipt.get("written") else "failed",
+                seq=chain_receipt.get("seq"),
+                hash=chain_receipt.get("hash"),
+            )
+
+        return RunResult(
+            request_id=ctx.request.request_id,
+            status=status,
+            output=output,
+            route=ctx.route,
+            attempts=ctx.attempt,
+            intent=ctx.intent,
+            entropy=ctx.entropy,
+            circuit_breaker=ctx.circuit_breaker,
+            council=ctx.council,
+            gate_decisions=ctx.gate_decisions,
+            escalation_payload=escalation_payload,
+            chain_receipt=chain_receipt,
+            plugin_state=dict(ctx.plugin_state),
+            trace=ctx.trace,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
