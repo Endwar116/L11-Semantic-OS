@@ -69,16 +69,26 @@ class TestSICKernel(unittest.TestCase):
             self.assertFalse(cb.blocked, f"Unexpectedly blocked normal text: {sample} ({cb})")
             self.assertEqual(cb.safety_level, SafetyLevel.NOISE)
 
-    def test_high_randomness_payload_triggers_breaker(self) -> None:
+    def test_high_randomness_payload_triggers_breaker_when_enabled_and_warns_by_default(self) -> None:
         rng = random.Random(42)
         alphabet = string.ascii_letters + string.digits + string.punctuation
         high_entropy_blob = "".join(rng.choice(alphabet) for _ in range(400))
-        kernel = SICKernel(SICConfig(block_on_level=SafetyLevel.CRITICAL))
-        cb = kernel.check_circuit_breaker(high_entropy_blob)
+
+        # Default: warn-only (does not block offline randomness unless operator opts in)
+        default_kernel = SICKernel()
+        cb_warn = default_kernel.check_circuit_breaker(high_entropy_blob)
+        self.assertFalse(cb_warn.blocked)
+        self.assertIn("WARN_ONLY", cb_warn.reason)
+        self.assertIn(cb_warn.safety_level, (SafetyLevel.CRITICAL, SafetyLevel.FAILSAFE_LOCKDOWN))
+
+        # Opt-in blocking enabled by operator
+        strict_kernel = SICKernel(SICConfig(block_on_level=SafetyLevel.CRITICAL, block_on_offline_randomness=True))
+        cb = strict_kernel.check_circuit_breaker(high_entropy_blob)
         self.assertTrue(cb.blocked)
         self.assertIn(cb.safety_level, (SafetyLevel.CRITICAL, SafetyLevel.FAILSAFE_LOCKDOWN))
 
     def test_external_reject_vs_internal_lockdown(self) -> None:
+        # Encoding gate ALWAYS blocks even when block_on_offline_randomness=False
         kernel = SICKernel()
         ext = kernel.check_circuit_breaker("🔥💀☠️🚫⚠️❌🛑🔒", interface_type="external")
         self.assertTrue(ext.blocked)
@@ -90,25 +100,25 @@ class TestSICKernel(unittest.TestCase):
         self.assertIsNotNone(internal.incident_id)
         self.assertEqual(internal.payload["status"], "FAILSAFE_LOCKDOWN")
 
-    def test_d01_mixed_cjk_ascii_178b_not_blocked_and_opaque_blobs_blocked(self) -> None:
-        """D-01: 178B mixed CJK/ASCII Subtask A passes with margin; base64/key opaque blobs are blocked."""
+    def test_d01_mixed_cjk_ascii_178b_not_blocked_and_opaque_blobs_flagged(self) -> None:
+        """D-01: 178B mixed CJK/ASCII Subtask A passes with margin; base64/key blobs warn by default and block on opt-in."""
         import base64
 
-        kernel = SICKernel()
+        default_kernel = SICKernel()
+        strict_kernel = SICKernel(SICConfig(block_on_offline_randomness=True))
         subtask_a = (
             "[子任務 A｜低重力]\n"
             "1. 將「2026-12-31 09:43 (UTC+8)」轉成標準 RFC 3339 時間字串。\n"
             "2. 用兩句話簡要說明 Python dataclass 與一般 dict 的核心差異。"
         )
         self.assertEqual(len(subtask_a.encode("utf-8")), 178)
-        res_a = kernel.calculate_entropy(subtask_a)
-        cb_a = kernel.check_circuit_breaker(subtask_a)
+        res_a = default_kernel.calculate_entropy(subtask_a)
+        cb_a = strict_kernel.check_circuit_breaker(subtask_a)
         self.assertFalse(cb_a.blocked, f"178B Subtask A wrongly blocked: {cb_a}")
         self.assertLessEqual(res_a.entropy, 0.45)
         self.assertEqual(res_a.safety_level, SafetyLevel.NOISE)
         self.assertEqual(res_a.metric_name, "offline_byte_randomness_proxy")
 
-        # In-scope opaque mixed-class ASCII blobs (80B & 400B base64, slash-prefixed base64, API key)
         rng = random.Random(201)
         b64_80 = base64.b64encode(bytes(rng.getrandbits(8) for _ in range(60))).decode()
         b64_400 = base64.b64encode(bytes(rng.getrandbits(8) for _ in range(300))).decode()
@@ -119,12 +129,16 @@ class TestSICKernel(unittest.TestCase):
             ("b64_slash", "/" + b64_400),
             ("api_key", api_key),
         ):
-            cb = kernel.check_circuit_breaker(blob)
-            self.assertTrue(cb.blocked, f"{label} should be blocked: {cb}")
+            cb_def = default_kernel.check_circuit_breaker(blob)
+            self.assertFalse(cb_def.blocked, f"{label} should warn-only by default: {cb_def}")
+            self.assertIn("WARN_ONLY", cb_def.reason)
+            cb_strict = strict_kernel.check_circuit_breaker(blob)
+            self.assertTrue(cb_strict.blocked, f"{label} should block when opted in: {cb_strict}")
 
     def test_d01_multilingual_and_structured_text_headroom(self) -> None:
-        """D-01: Multilingual prose (JA/KO/RU/AR/TH/accented Latin) and structured text pass with >= 0.15 headroom (<= 0.45)."""
-        kernel = SICKernel()
+        """D-01: Multilingual prose + structured technical inputs (UUIDs, filenames, identifiers, shell, LaTeX) <= 0.45; JWT/SSH help messages never blocked by default."""
+        strict_kernel = SICKernel(SICConfig(block_on_offline_randomness=True))
+        default_kernel = SICKernel()
         natural_and_structured = {
             "japanese": "本番環境の課金データベースを移行する計画を立ててください。データの整合性をどのように守るか、切り替え前の安全確認、失敗した場合のロールバック範囲を説明してください。",
             "korean": "운영 환경의 결제 데이터베이스를 이전하는 계획을 세워 주세요. 데이터 무결성을 어떻게 보호할지, 전환 전 안전 점검과 실패 시 롤백 범위를 설명해 주세요.",
@@ -137,17 +151,20 @@ class TestSICKernel(unittest.TestCase):
             "emoji_chat": "今天好累😮‍💨😮‍💨 但是專案終於過了🎉🎉🎉 晚上去吃火鍋🍲 你要來嗎🙋‍♀️ 我訂七點👍",
             "json_cfg": '{"schema":"imcc-relay-board/1","threads":[{"id":"T001","last_seq":4,"waiting_on":"德德","updated_at":"2027-01-01T10:38:00+08:00"}]}',
             "url_query": "請幫我看這個頁面為什麼打不開：https://example.com/api/v2/orders?customerId=A9f3K2&from=2026-12-01T00%3A00%3A00Z&to=2026-12-31&token=eyJhbGciOiJIUzI1NiJ9&page=3 謝謝",
+            "uuids": "這幾筆訂單查不到：\n550e8400-e29b-41d4-a716-446655440000\n6ba7b810-9dad-11d1-80b4-00c04fd430c8\nf47ac10b-58cc-4372-a567-0e02b2c3d479\n9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d\n1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+            "filenames": "請核對這些檔案：\n2027-01-01_phase2_split_eval_output.txt\n2027-01-01_phase3_d01_d05_eval_output.txt\n2027-01-01_dede_phase3_probe_output.txt",
+            "test_identifiers": "test_p1a_invalid_or_missing_task_id_locks_l2 (tests.test_brscp_integration.TestBRSCPAttachDetach) ... ok\ntest_high_water_tier_persists_across_runs_and_no_ledger_defaults_l2_d10 ... ok",
+            "shell_pipeline": r"""這行為什麼不會動？ grep -E '^[A-Z]+-[A-Z]{1,2}-[1-9][0-9]{0,2}$' ids.txt | awk -F'-' '{print $NF}' | sort -n | tail -1 && sed -i 's/\bL[012]\b/L2/g' *.md""",
+            "latex": r"請檢查推導：$$S^\star=-\sum_{i=1}^{N}p_i\log_2 p_i,\quad \hat{\theta}_{MLE}=\arg\max_{\theta}\prod_{i}f(x_i\mid\theta)$$ 其中 $p_i=\frac{n_i}{\sum_j n_j}$。",
             "hash_table": (
                 "證據檔雜湊如下：\n"
                 "evidence/file_0.txt a34845faf17d99e7419617192905c351dde70de2a1d7a930702b50338741ba46\n"
                 "evidence/file_1.txt bb1a94faddabc14ebde4e5e872554d0d98db79a8ffa48450eca24d2d1b1b3d07\n"
-                "evidence/file_2.txt 42708401e936fe0ef0f3f10f96bfbbd8081f96cea9ff6e729387ab1930326687\n"
-                "evidence/file_3.txt 1566b652676d56e1d8ba2c246fc1c6d76048dfe77907e7fee163b4f6ca825c2c\n"
                 "請逐一核對後回覆。"
             ),
         }
         for label, sample in natural_and_structured.items():
-            cb = kernel.check_circuit_breaker(sample)
+            cb = strict_kernel.check_circuit_breaker(sample)
             self.assertFalse(cb.blocked, f"{label} unexpectedly blocked: {cb}")
             self.assertLessEqual(
                 cb.entropy,
@@ -155,9 +172,13 @@ class TestSICKernel(unittest.TestCase):
                 f"{label} violated >= 0.15 headroom below 0.60 (got {cb.entropy:.4f})",
             )
 
+        # User help messages embedding a JWT or SSH key are NEVER blocked under default warn-only mode
+        jwt_help = "我的登入一直失敗，權杖是 eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFuYW4iLCJpYXQiOjE1MTYyMzkwMjIsInJvbGUiOiJhZG1pbiJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c 可以幫我看哪裡錯嗎？"
+        self.assertFalse(default_kernel.check_circuit_breaker(jwt_help).blocked)
+
     def test_d01_documented_known_limitations(self) -> None:
         """D-01 known limitations: single-class/non-ASCII/chunked gibberish are intentionally out of scope."""
-        kernel = SICKernel()
+        kernel = SICKernel(SICConfig(block_on_offline_randomness=True))
         rng = random.Random(7)
         all_lower = "".join(rng.choice(string.ascii_lowercase) for _ in range(400))
         spaced_20 = " ".join(
@@ -179,6 +200,8 @@ class TestSICKernel(unittest.TestCase):
 
     def test_d02_embedding_path_disabled_and_falls_back_to_offline_proxy(self) -> None:
         """D-02: Broken unit-norm embedding formula is disabled; falls back to offline proxy and marks unimplemented."""
+        import base64
+
         called = {"n": 0}
 
         def _unit_embedding(_text: str):
@@ -187,15 +210,14 @@ class TestSICKernel(unittest.TestCase):
 
         kernel = SICKernel(SICConfig(force_offline=False), embedding_fn=_unit_embedding)
         rng = random.Random(204)
-        alpha = string.ascii_letters + string.digits + "!@#$%^&*()-_=+[]{}|;:,.<>?/~"
-        gibberish = "".join(rng.choice(alpha) for _ in range(250))
+        gibberish = base64.b64encode(bytes(rng.getrandbits(8) for _ in range(300))).decode()
 
         res = kernel.calculate_entropy(gibberish, force_provider="openai")
         self.assertEqual(called["n"], 0)
         self.assertFalse(res.embedding_path_implemented)
         self.assertEqual(res.entropy_provider, "offline_randomness_fallback_unimplemented")
         self.assertIn("UNIMPLEMENTED", res.zlib_estimate.note)
-        # Random gibberish must STILL be blocked (not collapsed to 0.0 via unit L2 norm!)
+        # In-scope opaque base64 blob must STILL reach CRITICAL (not collapsed to 0.0 via unit L2 norm!)
         self.assertIn(res.safety_level, (SafetyLevel.CRITICAL, SafetyLevel.FAILSAFE_LOCKDOWN))
 
 

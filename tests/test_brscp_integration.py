@@ -767,6 +767,50 @@ class TestBRSCPAttachDetach(unittest.TestCase):
         self.assertIn(rec["final_verdict"], ("COMPLETE", "CONTINUE", "ESCALATE"))
         self.assertEqual(len(rec["contributing_agents"]) + len(rec["dissenting_agents"]), 3)
 
+    def test_d05_subtrack_inherits_parent_high_water_tier_d10(self) -> None:
+        """Stage 甲 丁: Subtracks created under an L2 parent inherit L2 high-water tier even with ALL_FALSE signals."""
+        all_false = {
+            "irreversible_action": False,
+            "external_effect": False,
+            "money_or_pricing": False,
+            "security_or_privacy": False,
+            "writes_files": False,
+            "production_path": False,
+            "multi_party": False,
+            "turn_ge_2": False,
+            "prev_verdict_continue": False,
+            "has_verifiable_artifact": False,
+        }
+        high_risk = {**all_false, "money_or_pricing": True, "irreversible_action": True}
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "subtrack_hw.jsonl")
+            ledger = SICJSChainLedger(log_path)
+            cfg = BRSCPConfig(
+                enable_prompt_protocol=True,
+                enable_code_gates=False,
+                enable_external_reviewer=False,
+                require_review_on_l2=False,
+            )
+            rt = L11Runtime(
+                fast_provider=MockProvider(model="gpt-4o", family="openai"),
+                chain_ledger=ledger,
+                plugins=[BRSCPPlugin(config=cfg)],
+            )
+            r1 = rt.run(RunRequest(message="transfer funds", task_id="LOS-HW-1", risk_signals=high_risk))
+            self.assertEqual(r1.plugin_state.get("brscp_tier"), "L2")
+
+            sub_req = rt.create_subtrack_request(
+                "LOS-HW-1",
+                "subtrack attempting downgrade with all_false",
+                risk_signals=all_false,
+            )
+            r_sub = rt.run(sub_req)
+            self.assertEqual(r_sub.plugin_state.get("brscp_tier"), "L2")
+            self.assertEqual(r_sub.chain_receipt["packet"]["task"]["id"], "LOS-ST-1")
+            ver = ledger.verify()
+            self.assertTrue(ver["pass"], ver)
+            self.assertEqual(ver["warnings"], [], ver)
+
 
 if __name__ == "__main__":
     unittest.main()

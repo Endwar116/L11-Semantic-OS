@@ -56,12 +56,21 @@ DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
 
 @dataclass
 class SICConfig:
-    """Configuration for SICKernel offline byte-randomness circuit breaker."""
+    """Configuration for SICKernel pre-inference encoding gate & offline randomness proxy.
+
+    By default (`block_on_offline_randomness=False`), the statistical offline
+    byte-randomness proxy emits audit warnings without blocking user input
+    (operators may opt in to blocking via `block_on_offline_randomness=True`).
+    The deterministic pre-entropy encoding gate (unmeasurable inputs such as
+    invalid UTF-8, private-use codepoints, extreme repetition, or emoji-only
+    payloads) ALWAYS blocks fail-closed.
+    """
 
     threshold_elevated: float = OFFLINE_RANDOMNESS_ELEVATED
     threshold_critical: float = OFFLINE_RANDOMNESS_CRITICAL
     threshold_lockdown: float = OFFLINE_RANDOMNESS_LOCKDOWN
     block_on_level: SafetyLevel = SafetyLevel.CRITICAL
+    block_on_offline_randomness: bool = False
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
     openai_api_key: Optional[str] = None
     openai_base_url: str = "https://api.openai.com/v1"
@@ -111,17 +120,21 @@ def offline_byte_randomness_proxy(text: str) -> Tuple[float, ZlibEntropyEstimate
     """Deterministic offline byte/character randomness proxy in `[0.0, 1.0]`.
 
     Decoupled from SIC 4D semantic entropy (`S★`). Designed with false-positive
-    safety first (blocking legitimate user input is worse than passing gibberish
-    to the model): natural multilingual text (ZH, EN, JA, KO, RU, AR, TH,
+    safety first: natural multilingual prose (ZH, EN, JA, KO, RU, AR, TH,
     accented Latin, emoji chat) and structured technical text (code, JSON,
-    URLs, 64-hex hash tables) stay well below `OFFLINE_RANDOMNESS_CRITICAL`
-    (0.60) with >= 0.15 headroom.
+    UUIDs, filenames, identifiers, shell pipelines, LaTeX, URLs, 64-hex hash
+    tables) stay well below `OFFLINE_RANDOMNESS_ELEVATED` (0.45) with >= 0.15
+    headroom below `OFFLINE_RANDOMNESS_CRITICAL` (0.60).
 
-    Scope (intended to block at >= 0.60):
+    By default `SICConfig.block_on_offline_randomness` is `False` (warn-only),
+    so even user help messages containing an embedded JWT or SSH key are not
+    silently rejected unless an operator explicitly enables blocking.
+
+    Scope (intended to flag at >= 0.60):
       - Long contiguous mixed-class ASCII blobs (e.g. base64 payloads, API
         keys/tokens >= 24 chars, high-symbol-density random ASCII strings).
 
-    Known limitations (NOT blocked by design; no ad-hoc special cases added):
+    Known limitations (NOT flagged by design; no ad-hoc special cases added):
       1. Low-class-diversity gibberish such as all-lowercase random ASCII.
       2. Random single-script non-ASCII gibberish (e.g. random Hanzi strings).
       3. Short or whitespace-fragmented random ASCII chunks (e.g. 20-char
@@ -152,29 +165,30 @@ def offline_byte_randomness_proxy(text: str) -> Tuple[float, ZlibEntropyEstimate
     for tok in tokens:
         if len(tok) < 2:
             continue
-        classes = [_char_class(c) for c in tok]
-
-        # Contiguous structural segments >= 24 chars mixing >= 3 ASCII classes
-        # (purely structural delimiter split; zero URL/prefix special cases).
-        for seg in re.split(r"[/\\?&=:,;()\[\]{}\"'<>|]+", tok):
+        # Segment tokens on universal structural/identifier delimiters
+        # (including `-`, `_`, `.`; zero format-specific special cases).
+        for seg in re.split(r"[/\\?&=:,;()\[\]{}\"'<>|\-_.]+", tok):
+            if not seg:
+                continue
+            seg_classes = [_char_class(c) for c in seg]
             if len(seg) >= 24:
-                seg_classes = {_char_class(c) for c in seg}
-                ascii_classes = seg_classes & {"LO", "UP", "DG", "SY"}
-                if len(ascii_classes) >= 3 and "NL" not in seg_classes and "NP" not in seg_classes:
+                seg_set = set(seg_classes)
+                ascii_classes = seg_set & {"LO", "UP", "DG", "SY"}
+                if len(ascii_classes) >= 3 and "NL" not in seg_set and "NP" not in seg_set:
                     long_opaque_chars += len(seg)
-
-        for i in range(len(tok) - 1):
-            a, b = classes[i], classes[i + 1]
-            total_pairs += 1
-            if a == b:
-                if a == "SY" and tok[i] != tok[i + 1]:
+            if len(seg) >= 2:
+                for i in range(len(seg) - 1):
+                    a, b = seg_classes[i], seg_classes[i + 1]
+                    total_pairs += 1
+                    if a == b:
+                        if a == "SY" and seg[i] != seg[i + 1]:
+                            chaotic_switches += 1
+                        continue
+                    if (a, b) == ("UP", "LO"):
+                        continue
+                    if a in ("NL", "NP") or b in ("NL", "NP"):
+                        continue
                     chaotic_switches += 1
-                continue
-            if (a, b) == ("UP", "LO"):
-                continue
-            if a in ("NL", "NP") or b in ("NL", "NP"):
-                continue
-            chaotic_switches += 1
 
     chaos_rate = chaotic_switches / max(total_pairs, 1)
     opaque_ratio = long_opaque_chars / max(n_chars, 1)
@@ -198,8 +212,8 @@ def offline_byte_randomness_proxy(text: str) -> Tuple[float, ZlibEntropyEstimate
 
     structural_anom = min(1.0, chaos_rate * 0.72 + opaque_ratio * 0.75)
     score = (
-        0.52 * structural_anom
-        + 0.28 * (sym_chaos * char_h_norm)
+        0.50 * structural_anom
+        + 0.30 * (sym_chaos * char_h_norm)
         + (0.12 + 0.08 * w_zlib) * (cr_norm * char_h_norm)
     )
     score = round(min(max(score, 0.0), 1.0), 4)
@@ -211,7 +225,8 @@ def offline_byte_randomness_proxy(text: str) -> Tuple[float, ZlibEntropyEstimate
         entropy_estimate=score,
         note=(
             "Offline byte-randomness proxy in [0,1] "
-            "(scope: long mixed-class ASCII blobs; known limits: single-class/short/non-ASCII gibberish)"
+            "(warn-only by default; scope: long mixed-class ASCII blobs; "
+            "known limits: single-class/short/non-ASCII gibberish)"
         ),
     )
     return score, estimate
@@ -358,7 +373,8 @@ class SICKernel:
             SafetyLevel.FAILSAFE_LOCKDOWN: self.config.threshold_lockdown,
         }
         block_threshold = threshold_map[self.config.block_on_level]
-        blocked = level_order[res.safety_level] >= level_order[self.config.block_on_level]
+        exceeded = level_order[res.safety_level] >= level_order[self.config.block_on_level]
+        blocked = bool(exceeded and self.config.block_on_offline_randomness)
 
         incident_id = None
         payload = None
@@ -366,21 +382,29 @@ class SICKernel:
             incident_id = str(uuid.uuid4())
             payload = get_lockdown_response("RANDOMNESS_LOCKDOWN", incident_id)
 
+        if blocked:
+            reason = f"Safety level {res.safety_level.value} >= {self.config.block_on_level.value}"
+            message = f"Circuit breaker triggered: offline_randomness {res.entropy:.4f} ({res.safety_level.value})"
+        elif exceeded:
+            reason = (
+                f"WARN_ONLY: Safety level {res.safety_level.value} >= {self.config.block_on_level.value} "
+                "(block_on_offline_randomness=False)"
+            )
+            message = (
+                f"Circuit breaker warning (not blocked): offline_randomness "
+                f"{res.entropy:.4f} ({res.safety_level.value})"
+            )
+        else:
+            reason = f"Safety level {res.safety_level.value} permitted"
+            message = f"Circuit breaker passed: offline_randomness {res.entropy:.4f} ({res.safety_level.value})"
+
         return CircuitBreakerResult(
             blocked=blocked,
-            reason=(
-                f"Safety level {res.safety_level.value} >= {self.config.block_on_level.value}"
-                if blocked
-                else f"Safety level {res.safety_level.value} permitted"
-            ),
+            reason=reason,
             entropy=res.entropy,
             threshold=block_threshold,
             safety_level=res.safety_level,
-            message=(
-                f"Circuit breaker triggered: offline_randomness {res.entropy:.4f} ({res.safety_level.value})"
-                if blocked
-                else f"Circuit breaker passed: offline_randomness {res.entropy:.4f} ({res.safety_level.value})"
-            ),
+            message=message,
             interface_type=interface_type,
             incident_id=incident_id,
             payload=payload,

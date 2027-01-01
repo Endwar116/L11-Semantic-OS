@@ -162,7 +162,14 @@ class GateDecision:
 
 @dataclass
 class RunRequest:
-    """Input payload for L11Runtime.run()."""
+    """Input payload for L11Runtime.run().
+
+    Note on ``task_deliverable``: only effective on the **first round** recorded
+    for a given ``task_id``. Subsequent rounds reusing the same ``task_id`` keep
+    the initially locked ``task.deliverable`` (SIC-JS 4.1 D-05), and supplying a
+    different non-empty ``task_deliverable`` on a later round records a visible
+    audit conflict rather than overwriting or silently merging.
+    """
 
     message: str
     request_id: str = ""
@@ -170,7 +177,7 @@ class RunRequest:
     interface_type: str = "external"  # "external" | "internal"
     task_id: Optional[str] = None
     task_priority: Optional[str] = None  # e.g. "P0" | "P1" | "P2"
-    task_deliverable: Optional[str] = None
+    task_deliverable: Optional[str] = None  # Applied ONLY on round 1 of task_id
     parent_task_id: Optional[str] = None
     relation_links: List[Dict[str, Any]] = field(default_factory=list)
     risk_signals: Optional[Dict[str, Optional[bool]]] = None

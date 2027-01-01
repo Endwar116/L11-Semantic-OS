@@ -127,17 +127,19 @@ class L11Runtime:
     ) -> RunRequest:
         """Build a RunRequest for a compound subtrack with its own child task.id.
 
-        Mints a monotonic, schema-valid child ``task_id`` when ``chain_ledger``
-        is attached and sets ``parent_task_id`` so the ledger emits a
-        ``sic:subtask_of`` entry in ``relation.links`` (Phase 3 D-05).
+        Requires an attached ``chain_ledger`` (fail-closed: without a ledger
+        unique monotonic child IDs and parent existence cannot be verified).
+        Persists a reservation for the minted ``task_id`` before ``run()`` so
+        pre-creating multiple subtracks never collides (D-05 丙1–丙3).
         """
+        if self.chain_ledger is None:
+            raise ValueError(
+                "Cannot create subtrack request without an attached chain_ledger "
+                "(unique child task_id and parent verification require a ledger)."
+            )
         if not SICJSChainLedger.is_valid_task_id(parent_task_id):
             raise ValueError(f"Invalid parent_task_id for SIC-JS 4.1: {parent_task_id!r}")
-        if self.chain_ledger is not None:
-            child_task_id = self.chain_ledger.mint_subtrack_task_id(parent_task_id, code=code)
-        else:
-            parts = parent_task_id.split("-")
-            child_task_id = f"{parts[0]}-{code}-1" if len(parts) == 3 else f"{code}-1"
+        child_task_id = self.chain_ledger.mint_subtrack_task_id(parent_task_id, code=code)
         return RunRequest(
             message=message,
             task_id=child_task_id,
@@ -163,7 +165,7 @@ class L11Runtime:
             ledger_attached=self.chain_ledger is not None,
             task_id_valid=task_id_valid,
             persisted_high_water_tier=(
-                self.chain_ledger.get_high_water_tier(req.task_id)
+                self.chain_ledger.get_effective_high_water_tier(req.task_id, req.parent_task_id)
                 if task_id_valid and self.chain_ledger is not None
                 else None
             ),

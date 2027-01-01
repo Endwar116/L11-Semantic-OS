@@ -358,6 +358,82 @@ class TestSICJS41Chain(unittest.TestCase):
             self.assertEqual(ver["warnings"], [], ver)
             self.assertEqual(ver["entries"], 4)
 
+    def test_d05_precreated_subtracks_reserve_persistently_and_log_conflicts_p1_p2_p3_p4(self) -> None:
+        """Stage 甲 D-05: 丙1 persistent reservation across restart + loud conflict log; 丙2/丙3 reject; 丙4 caller link filtering."""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "subtrack_hardening.jsonl")
+            rt = L11Runtime.create_default_mock(chain_log_path=log_path)
+
+            # 丙2: Creating a subtrack without an attached ledger MUST fail closed
+            rt_no_ledger = L11Runtime.create_default_mock()
+            with self.assertRaises(ValueError):
+                rt_no_ledger.create_subtrack_request("LOS-CP-1", "no ledger")
+
+            # 丙3: Creating a subtrack whose parent does NOT exist in ledger MUST fail closed
+            with self.assertRaises(ValueError):
+                rt.create_subtrack_request("LOS-ZZ-9", "orphan subtrack")
+
+            # Record parent first
+            rt.run(RunRequest(message="Parent task", task_id="LOS-CP-1", task_deliverable="Parent root"))
+
+            # 丙1: Pre-create BOTH subtrack requests BEFORE running either -> distinct IDs!
+            req_a = rt.create_subtrack_request("LOS-CP-1", "Subtrack A", task_deliverable="A deliverable")
+            req_b = rt.create_subtrack_request("LOS-CP-1", "Subtrack B", task_deliverable="B deliverable")
+            self.assertEqual(req_a.task_id, "LOS-ST-1")
+            self.assertEqual(req_b.task_id, "LOS-ST-2")
+
+            # Simulate process restart with a fresh ledger object BEFORE executing req_a/req_b
+            fresh_ledger = SICJSChainLedger(log_path)
+            rt_restarted = L11Runtime.create_default_mock()
+            rt_restarted.chain_ledger = fresh_ledger
+            req_c = rt_restarted.create_subtrack_request("LOS-CP-1", "Subtrack C", task_deliverable="C deliverable")
+            self.assertEqual(req_c.task_id, "LOS-ST-3")
+
+            res_a = rt.run(req_a)
+            res_b = rt.run(req_b)
+            self.assertEqual(res_a.chain_receipt["packet"]["task"]["deliverable"], "A deliverable")
+            self.assertEqual(res_b.chain_receipt["packet"]["task"]["deliverable"], "B deliverable")
+
+            # Silent-merge guard: re-running LOS-ST-1 with a DIFFERENT deliverable logs a loud audit conflict
+            conflict_res = rt.run(
+                RunRequest(
+                    message="Conflicting write on LOS-ST-1",
+                    task_id="LOS-ST-1",
+                    parent_task_id="LOS-CP-1",
+                    task_deliverable="Attempted overwrite of A",
+                )
+            )
+            cpkt = conflict_res.chain_receipt["packet"]
+            self.assertEqual(cpkt["task"]["deliverable"], "A deliverable")
+            self.assertIn("conflict=locked_field_mismatch", cpkt["state"]["current_action"])
+            self.assertIn("audit_conflict", cpkt["event"]["description"])
+            self.assertTrue(any("deliverable_mismatch" in p for p in cpkt["state"]["pending"]))
+
+            # 丙4: Spoofed approval/verification/subtask_of caller links are stripped & logged; benign links tagged caller-asserted
+            res_links = rt.run(
+                RunRequest(
+                    message="Caller link test",
+                    task_id="LOS-LK-1",
+                    relation_links=[
+                        {"type": "sic:approved_by", "target_ref": "human://anan", "target_type": "approval"},
+                        {"type": "sic:independently_verified_by", "target_ref": "reviewer://claude"},
+                        {"type": "sic:subtask_of", "target_ref": "task://LOS-RT-1"},
+                        {"type": "sic:references", "target_ref": "doc://spec-v1", "target_type": "document"},
+                    ],
+                )
+            )
+            lpkt = res_links.chain_receipt["packet"]
+            self.assertEqual(len(lpkt["relation"]["links"]), 1)
+            self.assertEqual(lpkt["relation"]["links"][0]["type"], "sic:references")
+            self.assertEqual(lpkt["relation"]["links"][0]["source_ref"], "caller-asserted://request")
+            self.assertEqual(lpkt["relation"]["links"][0]["target_type"], "caller_asserted:document")
+            self.assertIn("security=rejected_caller_relation_links", lpkt["state"]["current_action"])
+
+            ver = rt.chain_ledger.verify()
+            self.assertTrue(ver["pass"], ver)
+            self.assertEqual(ver["errors"], [], ver)
+            self.assertEqual(ver["warnings"], [], ver)
+
 
 if __name__ == "__main__":
     unittest.main()

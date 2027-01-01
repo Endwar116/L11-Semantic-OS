@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import os
 import re
-from typing import Any, Callable, Dict, List, Optional
+import threading
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import sicjs41_vendor as _sicjs
 from .models import RunContext, RunStatus
@@ -23,6 +25,19 @@ _SUBTRACK_CODE_RE = re.compile(r"^[A-Z]{1,2}$")
 _TIER_ORDER = {"L0": 0, "L1": 1, "L2": 2}
 _TIER_RE = re.compile(r"\bbrscp_tier=(L[012])\b")
 _SIMULATED_VERIFIER_PREFIXES = ("mock://", "mock-reviewer://", "sim://", "simulated://")
+_BLOCKED_CALLER_LINK_KEYWORDS = (
+    "approved",
+    "approval",
+    "verified",
+    "verifier",
+    "attested",
+    "attestation",
+    "certified",
+    "certification",
+    "signed",
+    "endorsed",
+    "subtask_of",
+)
 
 
 def _is_simulated_verifier(ref: str) -> bool:
@@ -80,6 +95,8 @@ class SICJSChainLedger:
         # strings in approval_refs/verifier_refs can NEVER certify completed or
         # independently_verified.
         self._approval_verifier = approval_verifier
+        self._reservation_path = f"{os.path.abspath(log_path)}.subtracks.json"
+        self._reservation_lock = threading.Lock()
         # Verify frozen embedded schema at construction time (fail-closed)
         _sicjs.schema_bytes()
         parent = os.path.dirname(os.path.abspath(log_path))
@@ -102,6 +119,36 @@ class SICJSChainLedger:
     def read_entries(self) -> List[Dict[str, Any]]:
         return _sicjs.read_log(self.log_path)
 
+    def _read_reservations(self) -> Dict[str, Dict[str, Any]]:
+        if not os.path.isfile(self._reservation_path):
+            return {}
+        try:
+            with open(self._reservation_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            reserved = data.get("reserved") if isinstance(data, dict) else None
+            return dict(reserved) if isinstance(reserved, dict) else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def _write_reservations(self, reserved: Dict[str, Dict[str, Any]]) -> None:
+        tmp_path = f"{self._reservation_path}.{os.getpid()}.tmp"
+        payload = {"schema": "l11-subtrack-reservations/1", "reserved": reserved}
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, sort_keys=True, indent=2)
+        os.replace(tmp_path, self._reservation_path)
+
+    def has_task_id(self, task_id: Optional[str]) -> bool:
+        """Return True iff `task_id` has been recorded in at least one ledger packet."""
+        if not self.is_valid_task_id(task_id):
+            return False
+        for row in self.read_entries():
+            pkt = row.get("packet")
+            if isinstance(pkt, dict):
+                t = pkt.get("task")
+                if isinstance(t, dict) and t.get("id") == task_id:
+                    return True
+        return False
+
     def get_high_water_tier(self, task_id: Optional[str]) -> Optional[str]:
         """Return the highest persisted BRSCP tier recorded for `task_id`, if any."""
         if not self.is_valid_task_id(task_id):
@@ -123,44 +170,190 @@ class SICJSChainLedger:
                     highest = tier
         return highest
 
-    def mint_subtrack_task_id(self, parent_task_id: str, *, code: str = "ST") -> str:
-        """Allocate a fresh, monotonic, schema-valid child task.id for a subtrack.
+    def _extract_parent_task_ids(self, entries: List[Dict[str, Any]]) -> Dict[str, str]:
+        """Map child task.id -> parent task.id from system-generated `sic:subtask_of` links."""
+        parents: Dict[str, str] = {}
+        for row in entries:
+            pkt = row.get("packet")
+            if not isinstance(pkt, dict):
+                continue
+            task = pkt.get("task")
+            rel = pkt.get("relation")
+            if not (isinstance(task, dict) and isinstance(rel, dict)):
+                continue
+            tid = task.get("id")
+            if not isinstance(tid, str) or tid in parents:
+                continue
+            for link in rel.get("links") or []:
+                if (
+                    isinstance(link, dict)
+                    and link.get("type") == "sic:subtask_of"
+                    and isinstance(link.get("target_ref"), str)
+                    and link["target_ref"].startswith("task://")
+                ):
+                    pt = link["target_ref"][len("task://"):]
+                    if self.is_valid_task_id(pt):
+                        parents[tid] = pt
+                        break
+        return parents
 
-        Preserves the parent's uppercase prefix (e.g. ``LOS`` from ``LOS-RT-1``)
-        and scans existing ledger entries so IDs are never reused (G-001).
+    def get_effective_high_water_tier(
+        self,
+        task_id: Optional[str],
+        parent_task_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Return max persisted BRSCP tier across `task_id` and its entire ancestor lineage (D-05 丁)."""
+        entries = self.read_entries()
+        parent_map = self._extract_parent_task_ids(entries)
+        # Also include reserved parent links (for pre-created subtracks not yet executed)
+        for cid, meta in self._read_reservations().items():
+            pt = meta.get("parent_task_id") if isinstance(meta, dict) else None
+            if cid not in parent_map and self.is_valid_task_id(pt):
+                parent_map[cid] = pt
+
+        lineage: List[str] = []
+        seen = set()
+        queue = [t for t in (task_id, parent_task_id) if self.is_valid_task_id(t)]
+        while queue:
+            cur = queue.pop(0)
+            if cur in seen:
+                continue
+            seen.add(cur)
+            lineage.append(cur)
+            anc = parent_map.get(cur)
+            if anc and anc not in seen:
+                queue.append(anc)
+
+        if not lineage:
+            return None
+
+        lineage_set = set(lineage)
+        highest: Optional[str] = None
+        for row in entries:
+            pkt = row.get("packet")
+            if not isinstance(pkt, dict):
+                continue
+            task = pkt.get("task")
+            if not isinstance(task, dict) or task.get("id") not in lineage_set:
+                continue
+            state = pkt.get("state")
+            action_text = state.get("current_action", "") if isinstance(state, dict) else ""
+            match = _TIER_RE.search(str(action_text))
+            if match:
+                tier = match.group(1)
+                if highest is None or _TIER_ORDER[tier] > _TIER_ORDER[highest]:
+                    highest = tier
+        return highest
+
+    def mint_subtrack_task_id(self, parent_task_id: str, *, code: str = "ST") -> str:
+        """Allocate and persistently reserve a fresh monotonic child task.id (D-05 丙1 & 丙3).
+
+        Rejects parent_task_id values not present in this ledger (丙3).
+        Persists the reservation in `<log_path>.subtracks.json` before returning
+        so pre-created subtracks never collide, even across process restarts (丙1).
         """
         if not self.is_valid_task_id(parent_task_id):
             raise ValueError(f"Invalid parent_task_id for SIC-JS 4.1: {parent_task_id!r}")
         if not _SUBTRACK_CODE_RE.match(code):
             raise ValueError(f"Subtrack code must be 1-2 uppercase ASCII letters: {code!r}")
+        if not self.has_task_id(parent_task_id):
+            raise ValueError(
+                f"Parent task_id {parent_task_id!r} not found in ledger; "
+                "refusing to mint orphan subtrack (D-05 丙3)."
+            )
 
         parts = parent_task_id.split("-")
         prefix = f"{parts[0]}-{code}-" if len(parts) == 3 else f"{code}-"
 
-        used_ids = set()
-        max_serial = 0
-        for row in self.read_entries():
-            pkt = row.get("packet")
-            if not isinstance(pkt, dict):
-                continue
-            task = pkt.get("task")
-            if not isinstance(task, dict):
-                continue
-            tid = task.get("id")
-            if isinstance(tid, str):
+        with self._reservation_lock:
+            reserved = self._read_reservations()
+            used_ids = set(reserved.keys())
+            max_serial = 0
+
+            def _scan_id(tid: str) -> None:
+                nonlocal max_serial
                 used_ids.add(tid)
                 if tid.startswith(prefix):
                     tail = tid[len(prefix):]
                     if tail.isdigit():
                         max_serial = max(max_serial, int(tail))
 
-        serial = max_serial + 1
-        while serial <= 999:
-            candidate = f"{prefix}{serial}"
-            if candidate != parent_task_id and candidate not in used_ids:
-                return candidate
-            serial += 1
-        raise ValueError(f"Exhausted SIC-JS 4.1 subtrack serial range (1-999) for prefix {prefix!r}")
+            for tid in list(reserved.keys()):
+                _scan_id(tid)
+            for row in self.read_entries():
+                pkt = row.get("packet")
+                if not isinstance(pkt, dict):
+                    continue
+                task = pkt.get("task")
+                if isinstance(task, dict) and isinstance(task.get("id"), str):
+                    _scan_id(task["id"])
+
+            serial = max_serial + 1
+            while serial <= 999:
+                candidate = f"{prefix}{serial}"
+                if candidate != parent_task_id and candidate not in used_ids:
+                    reserved[candidate] = {"parent_task_id": parent_task_id}
+                    self._write_reservations(reserved)
+                    return candidate
+                serial += 1
+            raise ValueError(f"Exhausted SIC-JS 4.1 subtrack serial range (1-999) for prefix {prefix!r}")
+
+    @staticmethod
+    def _is_blocked_caller_link_type(ltype: str) -> bool:
+        low = ltype.lower()
+        local = low.split(":", 1)[1] if ":" in low else low
+        return any(kw in local or kw in low for kw in _BLOCKED_CALLER_LINK_KEYWORDS)
+
+    @classmethod
+    def _process_caller_links(
+        cls,
+        caller_links: List[Dict[str, Any]],
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """Filter caller-supplied relation_links (D-05 丙4).
+
+        Rejects approval/verification/certification/subtask_of link types so callers
+        cannot spoof governance endorsements in the human-readable ledger.
+        Tags remaining benign caller links as `caller-asserted` so they are
+        visually distinct from system-generated links.
+        """
+        accepted: List[Dict[str, Any]] = []
+        rejected: List[str] = []
+        for item in caller_links:
+            if not isinstance(item, dict):
+                continue
+            ltype = item.get("type")
+            target = item.get("target_ref")
+            if not (isinstance(ltype, str) and _TYPED_LINK_TYPE_RE.match(ltype)):
+                rejected.append(str(ltype or "<invalid_type>"))
+                continue
+            if not (isinstance(target, str) and target):
+                rejected.append(f"{ltype}:<empty_target>")
+                continue
+            if cls._is_blocked_caller_link_type(ltype):
+                rejected.append(f"{ltype}->{target}")
+                continue
+
+            orig_source = item.get("source_ref")
+            if isinstance(orig_source, str) and orig_source:
+                src = orig_source if orig_source.startswith("caller-asserted:") else f"caller-asserted:{orig_source}"
+            else:
+                src = "caller-asserted://request"
+
+            orig_ttype = item.get("target_type")
+            if isinstance(orig_ttype, str) and orig_ttype:
+                ttype = orig_ttype if orig_ttype.startswith("caller_asserted:") else f"caller_asserted:{orig_ttype}"
+            else:
+                ttype = "caller_asserted"
+
+            accepted.append(
+                {
+                    "type": ltype,
+                    "target_ref": target,
+                    "target_type": ttype,
+                    "source_ref": src,
+                }
+            )
+        return accepted, rejected
 
     @staticmethod
     def _sanitize_typed_links(raw_links: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -209,19 +402,25 @@ class SICJSChainLedger:
 
         Enforces A-004 (No Sole Self-Certification), P1-d (`approval_verifier`
         required for completion), and D-05 (locks initial `task.deliverable`
-        across repeated runs on the same `task.id`; links subtrack child tasks
-        back to `parent_task_id` via `relation.links`).
+        with loud conflict auditing on mismatch; requires existing parent for
+        subtracks; strips spoofed approval/verification caller links).
         """
         rows = self.read_entries()
         next_round = (rows[-1]["packet"]["round"] + 1) if rows else 1
         upstream = rows[-1]["hash"][7:23] if rows else None
         ts = _sicjs.now_iso(self.tz_hours)
 
-        parent_tid = (
-            ctx.request.parent_task_id
-            if self.is_valid_task_id(ctx.request.parent_task_id)
-            else None
-        )
+        parent_tid: Optional[str] = None
+        if ctx.request.parent_task_id is not None:
+            if not self.is_valid_task_id(ctx.request.parent_task_id):
+                raise ValueError(f"Invalid parent_task_id for SIC-JS 4.1: {ctx.request.parent_task_id!r}")
+            if not self.has_task_id(ctx.request.parent_task_id):
+                raise ValueError(
+                    f"Parent task_id {ctx.request.parent_task_id!r} not found in ledger; "
+                    "refusing to record orphan subtrack (D-05 丙3)."
+                )
+            parent_tid = ctx.request.parent_task_id
+
         if parent_tid is not None and (
             not self.is_valid_task_id(ctx.request.task_id)
             or ctx.request.task_id == parent_tid
@@ -231,16 +430,29 @@ class SICJSChainLedger:
         else:
             task_id = _normalize_task_id(ctx.request.task_id, next_round)
 
-        # Preserve created_round and lock initial deliverable if continuing the same task_id
+        # Preserve created_round, locked initial deliverable, and locked parent_tid
         created_round = next_round
         locked_deliverable: Optional[str] = None
+        locked_parent_tid: Optional[str] = None
         prev_status = None
         for row in rows:
-            t = row["packet"].get("task")
+            pkt_row = row["packet"]
+            t = pkt_row.get("task")
             if isinstance(t, dict) and t.get("id") == task_id:
                 created_round = t.get("created_round", created_round)
                 if locked_deliverable is None and isinstance(t.get("deliverable"), str) and t.get("deliverable"):
                     locked_deliverable = t["deliverable"]
+                if locked_parent_tid is None:
+                    rel_row = pkt_row.get("relation") or {}
+                    for lk in rel_row.get("links") or []:
+                        if (
+                            isinstance(lk, dict)
+                            and lk.get("type") == "sic:subtask_of"
+                            and isinstance(lk.get("target_ref"), str)
+                            and lk["target_ref"].startswith("task://")
+                        ):
+                            locked_parent_tid = lk["target_ref"][len("task://"):]
+                            break
                 prev_status = t.get("status")
 
         priority = ctx.request.task_priority if ctx.request.task_priority in ("P0", "P1", "P2") else "P1"
@@ -259,8 +471,6 @@ class SICJSChainLedger:
             not self.require_approval_prefix
             or any(str(a).startswith(self.require_approval_prefix) for a in approvals)
         )
-        # P1-d: Require an explicitly configured out-of-band approval_verifier
-        # before trusting caller-supplied approval/verifier strings.
         externally_attested = bool(
             self._approval_verifier is not None
             and has_independent_verifier
@@ -282,21 +492,36 @@ class SICJSChainLedger:
             )
             created_round = next_round
             locked_deliverable = None
+            locked_parent_tid = None
             task_status = "completed" if can_complete else "in_progress"
         elif can_complete:
             task_status = "completed"
         else:
             task_status = "in_progress"
 
-        # D-05: Lock initial task.deliverable across repeated runs on the same task_id
-        # so route/status changes never mutate task.deliverable without task_revision_approved.
+        # D-05: Lock initial task.deliverable & detect/log silent-merge attempts visibly
+        conflicts: List[str] = []
+        explicit_deliv = (ctx.request.task_deliverable or "").strip()
         if locked_deliverable is not None:
             task_deliverable = locked_deliverable
+            if explicit_deliv and explicit_deliv != locked_deliverable:
+                conflicts.append(
+                    f"deliverable_mismatch(locked={locked_deliverable!r}, attempted={explicit_deliv!r})"
+                )
         else:
-            explicit_deliv = (ctx.request.task_deliverable or "").strip()
             task_deliverable = explicit_deliv or f"L11 governed response for {task_id}"
 
-        # D-05: Build schema-valid relation.links (subtrack -> parent + caller links)
+        if locked_parent_tid is not None and parent_tid is not None and parent_tid != locked_parent_tid:
+            conflicts.append(
+                f"parent_mismatch(locked={locked_parent_tid!r}, attempted={parent_tid!r})"
+            )
+            parent_tid = locked_parent_tid
+
+        if conflicts:
+            ctx.plugin_state["_ledger_conflicts"] = list(conflicts)
+            ctx.add_trace("sicjs41_conflict", "detected", conflicts=list(conflicts))
+
+        # D-05: Build schema-valid relation.links (system subtrack link + filtered caller links)
         raw_links: List[Dict[str, Any]] = []
         if parent_tid is not None and parent_tid != task_id:
             raw_links.append(
@@ -307,8 +532,13 @@ class SICJSChainLedger:
                     "source_ref": f"task://{task_id}",
                 }
             )
+        rejected_caller_links: List[str] = []
         if ctx.request.relation_links:
-            raw_links.extend(ctx.request.relation_links)
+            caller_ok, rejected_caller_links = self._process_caller_links(ctx.request.relation_links)
+            raw_links.extend(caller_ok)
+        if rejected_caller_links:
+            ctx.plugin_state["_security_rejected_caller_links"] = list(rejected_caller_links)
+            ctx.add_trace("security", "rejected_caller_relation_links", rejected=list(rejected_caller_links))
         relation_links = self._sanitize_typed_links(raw_links)
 
         # Build extensions list cleanly
@@ -359,6 +589,7 @@ class SICJSChainLedger:
             }
 
         ignored_plugin_approval = bool(ctx.plugin_state.get("_security_ignored_plugin_approval_refs"))
+        ignored_tier_override = bool(ctx.plugin_state.get("_security_ignored_user_tier_override"))
         pending: List[str] = []
         if status == RunStatus.DELIVERED and not can_complete:
             pending.append("Awaiting verified external approval to mark task completed (SIC-JS 4.1 A-004)")
@@ -366,6 +597,12 @@ class SICJSChainLedger:
             pending.append(f"Resolve {status.value} before delivery")
         if ignored_plugin_approval:
             pending.append("Security audit: ignored_plugin_approval_refs (untrusted plugin_state injection blocked)")
+        if ignored_tier_override:
+            pending.append("Security audit: ignored_user_tier_override (unverified caller override ignored)")
+        if rejected_caller_links:
+            pending.append(f"Security audit: rejected_caller_relation_links={rejected_caller_links}")
+        for cf in conflicts:
+            pending.append(f"Audit conflict (locked value preserved): {cf}")
 
         explicit_goal = (
             ctx.intent.explicit_vector
@@ -380,7 +617,27 @@ class SICJSChainLedger:
 
         brscp_tier = ctx.plugin_state.get("brscp_tier")
         tier_suffix = f" brscp_tier={brscp_tier}" if brscp_tier in _TIER_ORDER else ""
-        sec_suffix = " security=ignored_plugin_approval_refs" if ignored_plugin_approval else ""
+        audit_tags: List[str] = []
+        if ignored_plugin_approval:
+            audit_tags.append("security=ignored_plugin_approval_refs")
+        if ignored_tier_override:
+            audit_tags.append("security=ignored_user_tier_override")
+        if rejected_caller_links:
+            audit_tags.append("security=rejected_caller_relation_links")
+        if conflicts:
+            audit_tags.append("conflict=locked_field_mismatch")
+        audit_suffix = (" " + " ".join(audit_tags)) if audit_tags else ""
+
+        desc_tags: List[str] = []
+        if ignored_plugin_approval:
+            desc_tags.append("security: ignored_plugin_approval_refs")
+        if ignored_tier_override:
+            desc_tags.append("security: ignored_user_tier_override")
+        if rejected_caller_links:
+            desc_tags.append(f"security: rejected_caller_relation_links={len(rejected_caller_links)}")
+        if conflicts:
+            desc_tags.append(f"audit_conflict: {'; '.join(conflicts)}")
+        desc_suffix = f" [{' | '.join(desc_tags)}]" if desc_tags else ""
 
         packet: Dict[str, Any] = {
             "sic_version": "4.1",
@@ -405,7 +662,7 @@ class SICJSChainLedger:
             },
             "state": {
                 "context": self.context_label,
-                "current_action": f"route={ctx.route.value} status={status.value} attempts={ctx.attempt}{tier_suffix}{sec_suffix}",
+                "current_action": f"route={ctx.route.value} status={status.value} attempts={ctx.attempt}{tier_suffix}{audit_suffix}",
                 "pending": pending,
                 "tone": "audit",
             },
@@ -420,8 +677,7 @@ class SICJSChainLedger:
                 "timestamp": ts,
                 "description": (
                     f"L11 run {ctx.request.request_id} finished with status={status.value} "
-                    f"via route={ctx.route.value} (attempts={ctx.attempt})"
-                    + (" [security: ignored_plugin_approval_refs]" if ignored_plugin_approval else "")
+                    f"via route={ctx.route.value} (attempts={ctx.attempt}){desc_suffix}"
                 ),
                 "trigger": "user_instruction" if next_round == 1 else "milestone",
             },
