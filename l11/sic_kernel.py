@@ -59,11 +59,19 @@ class SICConfig:
     """Configuration for SICKernel pre-inference encoding gate & offline randomness proxy.
 
     By default (`block_on_offline_randomness=False`), the statistical offline
-    byte-randomness proxy emits audit warnings without blocking user input
-    (operators may opt in to blocking via `block_on_offline_randomness=True`).
+    byte-randomness proxy emits audit warnings without blocking user input.
     The deterministic pre-entropy encoding gate (unmeasurable inputs such as
     invalid UTF-8, private-use codepoints, extreme repetition, or emoji-only
     payloads) ALWAYS blocks fail-closed.
+
+    WARNING regarding `block_on_offline_randomness=True`:
+      Blocking mode on the offline byte-randomness proxy **failed acceptance
+      and is NOT recommended for production use**. On the 2027-01-01 audit
+      corpus, enabling blocking caused false positives on legitimate inputs
+      (URL-encoded Chinese query `0.6072`, small image data URI `0.6045`, PEM
+      certificate `0.6156`) while simultaneously failing to block pure 400-char
+      base64 (`0.5821`) and hyphenated base64 (`0.3252`). Keep the default
+      warn-only setting (`False`) unless conducting isolated offline experiments.
     """
 
     threshold_elevated: float = OFFLINE_RANDOMNESS_ELEVATED

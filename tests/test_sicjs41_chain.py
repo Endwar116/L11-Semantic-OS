@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import tempfile
+import threading
 import unittest
 
 from l11 import (
@@ -13,6 +15,11 @@ from l11 import (
     RunStatus,
     SICJSChainLedger,
 )
+
+
+def _mp_mint_worker(log_path: str, parent_id: str, count: int, q: "multiprocessing.Queue") -> None:
+    lg = SICJSChainLedger(log_path)
+    q.put([lg.mint_subtrack_task_id(parent_id) for _ in range(count)])
 
 
 class TestSICJS41Chain(unittest.TestCase):
@@ -433,6 +440,86 @@ class TestSICJS41Chain(unittest.TestCase):
             self.assertTrue(ver["pass"], ver)
             self.assertEqual(ver["errors"], [], ver)
             self.assertEqual(ver["warnings"], [], ver)
+
+    def test_d05_concurrent_subtrack_minting_multithread_and_multiprocess(self) -> None:
+        """D-05 丙1 concurrency: Concurrent minting across ledger objects, threads, and OS processes produces zero collisions or errors."""
+        # 1. Two distinct SICJSChainLedger objects across two threads (40 each = 80 unique)
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "mt.jsonl")
+            rt = L11Runtime.create_default_mock(chain_log_path=log_path)
+            rt.run(RunRequest(message="Parent", task_id="LOS-CP-1"))
+
+            objs = [SICJSChainLedger(log_path) for _ in range(2)]
+            results: list[list[str]] = [[], []]
+            errors: list[Exception] = []
+
+            def _worker(idx: int) -> None:
+                try:
+                    results[idx] = [objs[idx].mint_subtrack_task_id("LOS-CP-1") for _ in range(40)]
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(errors, [], f"Thread errors during concurrent minting: {errors}")
+            all_ids = results[0] + results[1]
+            self.assertEqual(len(all_ids), 80)
+            self.assertEqual(len(set(all_ids)), 80)
+
+        # 2. Two separate OS processes (40 each = 80 unique)
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "mp.jsonl")
+            rt = L11Runtime.create_default_mock(chain_log_path=log_path)
+            rt.run(RunRequest(message="Parent", task_id="LOS-CP-1"))
+
+            mp_ctx = multiprocessing.get_context("fork")
+            q = mp_ctx.Queue()
+            procs = [mp_ctx.Process(target=_mp_mint_worker, args=(log_path, "LOS-CP-1", 40, q)) for _ in range(2)]
+            for p in procs:
+                p.start()
+            collected: list[str] = []
+            for _ in procs:
+                collected.extend(q.get(timeout=30))
+            for p in procs:
+                p.join(10)
+                self.assertEqual(p.exitcode, 0)
+
+            self.assertEqual(len(collected), 80)
+            self.assertEqual(len(set(collected)), 80)
+
+    def test_d05_caller_link_strict_allowlist_blocks_all_unlisted_types(self) -> None:
+        """D-05 丙4: Strict allowlist permits only neutral informational types (e.g. sic:references) and rejects all authority/review synonyms."""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "allowlist.jsonl")
+            rt = L11Runtime.create_default_mock(chain_log_path=log_path)
+            links = [
+                {"type": t, "target_ref": "human://anan"}
+                for t in (
+                    "sic:approved_by",
+                    "sic:independently_verified_by",
+                    "sic:Approved_By",
+                    "sic:signed_off_by",
+                    "sic:reviewed_by",
+                    "sic:authorized_by",
+                    "sic:endorsed_by",
+                    "sic:accepted_by",
+                    "sic:owner",
+                    "sic:passed_review_of",
+                    "sic:references",
+                )
+            ]
+            res = rt.run(RunRequest(message="Allowlist check", task_id="LOS-AL-1", relation_links=links))
+            pkt = res.chain_receipt["packet"]
+            written_types = [lk["type"] for lk in pkt["relation"]["links"]]
+            self.assertEqual(written_types, ["sic:references"])
+            self.assertEqual(pkt["relation"]["links"][0]["target_type"], "caller_asserted")
+            self.assertEqual(pkt["relation"]["links"][0]["source_ref"], "caller-asserted://request")
+            self.assertIn("security=rejected_caller_relation_links", pkt["state"]["current_action"])
+            self.assertTrue(rt.chain_ledger.verify()["pass"])
 
 
 if __name__ == "__main__":

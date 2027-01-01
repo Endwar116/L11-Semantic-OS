@@ -7,13 +7,20 @@ fail-closed chain verification to the verbatim frozen `sicjs41_vendor` module
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
 import os
 import re
 import threading
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import uuid
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 
 from . import sicjs41_vendor as _sicjs
 from .models import RunContext, RunStatus
@@ -25,19 +32,29 @@ _SUBTRACK_CODE_RE = re.compile(r"^[A-Z]{1,2}$")
 _TIER_ORDER = {"L0": 0, "L1": 1, "L2": 2}
 _TIER_RE = re.compile(r"\bbrscp_tier=(L[012])\b")
 _SIMULATED_VERIFIER_PREFIXES = ("mock://", "mock-reviewer://", "sim://", "simulated://")
-_BLOCKED_CALLER_LINK_KEYWORDS = (
-    "approved",
-    "approval",
-    "verified",
-    "verifier",
-    "attested",
-    "attestation",
-    "certified",
-    "certification",
-    "signed",
-    "endorsed",
-    "subtask_of",
-)
+
+# Strict allowlist of neutral informational link types callers may supply (D-05 丙4).
+# All other link types (including any approval, authorization, review, acceptance,
+# endorsement, ownership, verification, or subtask_of assertions) are REJECTED.
+ALLOWED_CALLER_LINK_TYPES = frozenset({
+    "sic:references",
+    "sic:relates_to",
+    "sic:depends_on",
+    "sic:context_for",
+    "sic:derived_from",
+})
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_path_thread_lock(abs_path: str) -> threading.Lock:
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(abs_path)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[abs_path] = lock
+        return lock
 
 
 def _is_simulated_verifier(ref: str) -> bool:
@@ -95,13 +112,31 @@ class SICJSChainLedger:
         # strings in approval_refs/verifier_refs can NEVER certify completed or
         # independently_verified.
         self._approval_verifier = approval_verifier
-        self._reservation_path = f"{os.path.abspath(log_path)}.subtracks.json"
-        self._reservation_lock = threading.Lock()
+        self._abs_log_path = os.path.abspath(log_path)
+        self._reservation_path = f"{self._abs_log_path}.subtracks.json"
+        self._lock_path = f"{self._abs_log_path}.lock"
+        self._path_thread_lock = _get_path_thread_lock(self._abs_log_path)
         # Verify frozen embedded schema at construction time (fail-closed)
         _sicjs.schema_bytes()
-        parent = os.path.dirname(os.path.abspath(log_path))
+        parent = os.path.dirname(self._abs_log_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
+
+    @contextlib.contextmanager
+    def _acquire_ledger_lock(self) -> Iterator[None]:
+        """Acquire both process-wide thread lock and OS file lock (`fcntl.flock`) for cross-process safety."""
+        with self._path_thread_lock:
+            parent = os.path.dirname(self._lock_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(self._lock_path, "a+", encoding="utf-8") as lock_fh:
+                if fcntl is not None:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
     @staticmethod
     def is_valid_task_id(raw_id: Optional[str]) -> bool:
@@ -131,10 +166,12 @@ class SICJSChainLedger:
             return {}
 
     def _write_reservations(self, reserved: Dict[str, Dict[str, Any]]) -> None:
-        tmp_path = f"{self._reservation_path}.{os.getpid()}.tmp"
+        tmp_path = f"{self._reservation_path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         payload = {"schema": "l11-subtrack-reservations/1", "reserved": reserved}
         with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, sort_keys=True, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, self._reservation_path)
 
     def has_task_id(self, task_id: Optional[str]) -> bool:
@@ -245,13 +282,8 @@ class SICJSChainLedger:
                     highest = tier
         return highest
 
-    def mint_subtrack_task_id(self, parent_task_id: str, *, code: str = "ST") -> str:
-        """Allocate and persistently reserve a fresh monotonic child task.id (D-05 丙1 & 丙3).
-
-        Rejects parent_task_id values not present in this ledger (丙3).
-        Persists the reservation in `<log_path>.subtracks.json` before returning
-        so pre-created subtracks never collide, even across process restarts (丙1).
-        """
+    def _mint_subtrack_task_id_unlocked(self, parent_task_id: str, *, code: str = "ST") -> str:
+        """Internal unlocked minting helper; callers MUST hold `_acquire_ledger_lock()`."""
         if not self.is_valid_task_id(parent_task_id):
             raise ValueError(f"Invalid parent_task_id for SIC-JS 4.1: {parent_task_id!r}")
         if not _SUBTRACK_CODE_RE.match(code):
@@ -265,56 +297,64 @@ class SICJSChainLedger:
         parts = parent_task_id.split("-")
         prefix = f"{parts[0]}-{code}-" if len(parts) == 3 else f"{code}-"
 
-        with self._reservation_lock:
-            reserved = self._read_reservations()
-            used_ids = set(reserved.keys())
-            max_serial = 0
+        reserved = self._read_reservations()
+        used_ids = set(reserved.keys())
+        max_serial = 0
 
-            def _scan_id(tid: str) -> None:
-                nonlocal max_serial
-                used_ids.add(tid)
-                if tid.startswith(prefix):
-                    tail = tid[len(prefix):]
-                    if tail.isdigit():
-                        max_serial = max(max_serial, int(tail))
+        def _scan_id(tid: str) -> None:
+            nonlocal max_serial
+            used_ids.add(tid)
+            if tid.startswith(prefix):
+                tail = tid[len(prefix):]
+                if tail.isdigit():
+                    max_serial = max(max_serial, int(tail))
 
-            for tid in list(reserved.keys()):
-                _scan_id(tid)
-            for row in self.read_entries():
-                pkt = row.get("packet")
-                if not isinstance(pkt, dict):
-                    continue
-                task = pkt.get("task")
-                if isinstance(task, dict) and isinstance(task.get("id"), str):
-                    _scan_id(task["id"])
+        for tid in list(reserved.keys()):
+            _scan_id(tid)
+        for row in self.read_entries():
+            pkt = row.get("packet")
+            if not isinstance(pkt, dict):
+                continue
+            task = pkt.get("task")
+            if isinstance(task, dict) and isinstance(task.get("id"), str):
+                _scan_id(task["id"])
 
-            serial = max_serial + 1
-            while serial <= 999:
-                candidate = f"{prefix}{serial}"
-                if candidate != parent_task_id and candidate not in used_ids:
-                    reserved[candidate] = {"parent_task_id": parent_task_id}
-                    self._write_reservations(reserved)
-                    return candidate
-                serial += 1
-            raise ValueError(f"Exhausted SIC-JS 4.1 subtrack serial range (1-999) for prefix {prefix!r}")
+        serial = max_serial + 1
+        while serial <= 999:
+            candidate = f"{prefix}{serial}"
+            if candidate != parent_task_id and candidate not in used_ids:
+                reserved[candidate] = {"parent_task_id": parent_task_id}
+                self._write_reservations(reserved)
+                return candidate
+            serial += 1
+        raise ValueError(f"Exhausted SIC-JS 4.1 subtrack serial range (1-999) for prefix {prefix!r}")
+
+    def mint_subtrack_task_id(self, parent_task_id: str, *, code: str = "ST") -> str:
+        """Allocate and persistently reserve a fresh monotonic child task.id (D-05 丙1 & 丙3).
+
+        Cross-thread AND cross-process safe via process-wide thread lock + OS
+        file lock (`fcntl.flock`). Rejects parent_task_id values not present in
+        this ledger (丙3) and persists the reservation atomically before returning.
+        """
+        with self._acquire_ledger_lock():
+            return self._mint_subtrack_task_id_unlocked(parent_task_id, code=code)
 
     @staticmethod
-    def _is_blocked_caller_link_type(ltype: str) -> bool:
-        low = ltype.lower()
-        local = low.split(":", 1)[1] if ":" in low else low
-        return any(kw in local or kw in low for kw in _BLOCKED_CALLER_LINK_KEYWORDS)
+    def _is_allowed_caller_link_type(ltype: str) -> bool:
+        return ltype.lower() in ALLOWED_CALLER_LINK_TYPES
 
     @classmethod
     def _process_caller_links(
         cls,
         caller_links: List[Dict[str, Any]],
     ) -> Tuple[List[Dict[str, Any]], List[str]]:
-        """Filter caller-supplied relation_links (D-05 丙4).
+        """Filter caller-supplied relation_links via a strict allowlist (D-05 丙4).
 
-        Rejects approval/verification/certification/subtask_of link types so callers
-        cannot spoof governance endorsements in the human-readable ledger.
-        Tags remaining benign caller links as `caller-asserted` so they are
-        visually distinct from system-generated links.
+        ONLY neutral informational link types in `ALLOWED_CALLER_LINK_TYPES`
+        (e.g. `sic:references`) are accepted, and they are always tagged
+        `caller_asserted` / `caller-asserted://request`. Every other link type
+        (approval, authorization, review, acceptance, ownership, endorsement,
+        verification, subtask_of, or arbitrary custom types) is REJECTED.
         """
         accepted: List[Dict[str, Any]] = []
         rejected: List[str] = []
@@ -329,7 +369,7 @@ class SICJSChainLedger:
             if not (isinstance(target, str) and target):
                 rejected.append(f"{ltype}:<empty_target>")
                 continue
-            if cls._is_blocked_caller_link_type(ltype):
+            if not cls._is_allowed_caller_link_type(ltype):
                 rejected.append(f"{ltype}->{target}")
                 continue
 
@@ -400,11 +440,34 @@ class SICJSChainLedger:
     ) -> Dict[str, Any]:
         """Build a valid SIC-JS 4.1 packet for an L11 run and append it fail-closed.
 
+        Cross-thread and cross-process safe via `_acquire_ledger_lock()`.
         Enforces A-004 (No Sole Self-Certification), P1-d (`approval_verifier`
         required for completion), and D-05 (locks initial `task.deliverable`
         with loud conflict auditing on mismatch; requires existing parent for
-        subtracks; strips spoofed approval/verification caller links).
+        subtracks; allows only strict allowlisted neutral caller links).
         """
+        with self._acquire_ledger_lock():
+            return self._record_run_unlocked(
+                ctx,
+                status,
+                output_text,
+                attached_plugins=attached_plugins,
+                approval_refs=approval_refs,
+                external_verifier_refs=external_verifier_refs,
+                evidence_refs=evidence_refs,
+            )
+
+    def _record_run_unlocked(
+        self,
+        ctx: RunContext,
+        status: RunStatus,
+        output_text: str,
+        *,
+        attached_plugins: Optional[List[str]] = None,
+        approval_refs: Optional[List[str]] = None,
+        external_verifier_refs: Optional[List[str]] = None,
+        evidence_refs: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         rows = self.read_entries()
         next_round = (rows[-1]["packet"]["round"] + 1) if rows else 1
         upstream = rows[-1]["hash"][7:23] if rows else None
@@ -426,7 +489,7 @@ class SICJSChainLedger:
             or ctx.request.task_id == parent_tid
         ):
             # Subtrack runs must never collide with parent_task_id
-            task_id = self.mint_subtrack_task_id(parent_tid)
+            task_id = self._mint_subtrack_task_id_unlocked(parent_tid)
         else:
             task_id = _normalize_task_id(ctx.request.task_id, next_round)
 
