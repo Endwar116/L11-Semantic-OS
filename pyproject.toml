@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "l11-semantic-os"
+version = "2.0.0"
+description = "L11 Semantic OS — standalone zero-n8n Python runtime with SIC-JS 4.1 ledger and pluggable BRSCP adapter"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "AGPL-3.0-or-later"}
+dependencies = []
+
+[project.scripts]
+l11 = "l11.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["l11*"]

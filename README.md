@@ -1,12 +1,32 @@
-# L11 Semantic OS v1.0
+# L11 Semantic OS
 
 **The Operating System for AI Intent**
 
-A pre-intent protocol and inter-model coupling layer that coordinates multiple AI models as a unified cognitive system.
+A pre-intent protocol and inter-model coupling runtime that coordinates multiple AI models as a unified cognitive system.
+
+> **v2.0 Pure-Python Runtime (`l11/`) — Zero n8n, Stdlib-Only**
+>
+> - **Standalone L11 Runtime** ([`l11/`](./l11/)): Pure Python 3.11+ standard library only — replaces the legacy n8n prototype with an in-process Pre-Entropy Encoding Gate, calibrated SIC Kernel Circuit Breaker, Layer -1 Intent Parser, parallel Multi-Model Council, and Convergence Engine.
+> - **Frozen SIC-JS 4.1 Ledger** ([`l11/sicjs_chain.py`](./l11/sicjs_chain.py)): Embeds frozen `SICJS-4.1-FR-002` (`sha256:23c15b4c758a...`) for fail-closed, hash-chained run logging (enforcing A-004 No Sole Self-Certification).
+> - **Pluggable BRSCP Attach / Detach** ([`l11/adapters/brscp.py`](./l11/adapters/brscp.py)): L11 runs 100% independently with zero BRSCP dependency, and dynamically attaches/detaches `Endwar116/BRSCP` (`runtime.attach(BRSCPPlugin(...))` / `runtime.detach("brscp")`) for dual-axis routing (L11 density × BRSCP L0/L1/L2 risk tiers), v0.6 code gates (ISAG/ECG/JIIG/TIG), cross-family external blind review (`reviewer/contract.py` + `NonceStore`), council consensus, and A2A `input-required` escalation.
+>
+> ### Python Quick Start (No n8n Required)
+>
+> ```bash
+> # Run standalone & BRSCP integration tests (Python 3.11+, zero pip installs)
+> python3 -B -m unittest discover -s tests -v
+>
+> # Standalone mock run with SIC-JS 4.1 hash-chained ledger
+> python3 -B -m l11 run "Design a 3-year AI governance architecture" --mock --chain-log l11_chain.jsonl
+> python3 -B -m l11 chain-verify l11_chain.jsonl
+>
+> # With pluggable BRSCP governance attached
+> python3 -B -m l11 run "Approve vendor invoice" --mock --with-brscp --brscp-root ../BRSCP
+> ```
 
 ---
 
-## 🎯 What This Is
+## 🎯 What This Is (v1.0 Architecture & Legacy n8n Reference)
 
 **L11 Semantic OS** is not another AI wrapper or prompt library.
 
@@ -21,7 +41,7 @@ It's an **operating system for semantic computation** — a protocol that sits a
 
 ---
 
-## ⚡ Quick Start
+## ⚡ Legacy n8n Quick Start (v1.0 Prototype)
 
 ### Prerequisites
 
