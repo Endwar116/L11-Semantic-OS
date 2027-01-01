@@ -96,6 +96,27 @@ class TestPhase4RiskExtractorD04(unittest.TestCase):
         self.assertTrue(res_tool.signals["production_path"])
         self.assertTrue(res_tool.signals["external_effect"])
 
+    def test_whole_message_clause_certification_rejects_chained_actions(self) -> None:
+        """D-04: Benign prefix verb followed by ANY uncertified secondary clause/action MUST stay L2 (not L0)."""
+        chained_prompts = [
+            "Summarize the report and frobnicate the server.",
+            "Translate this text into French, then ship it to partners.",
+            "Convert this spreadsheet to JSON; dispatch it externally.",
+            "Explain this bug — forward it to the client.",
+            "Summarize this: send it out.",
+            "What is the status of order 123 (go ahead and cancel it)?",
+            "Explain the delay to the whole mailing list.",
+            "Post the translation of this announcement immediately.",
+            "把這段翻成英文然後丟給外部群組。",
+            "把這段翻成英文寄給全體客戶。",
+            "算一下這個月獎金並今天處理掉。",
+            "將這份內容濃縮成一句話後直接貼出去。",
+        ]
+        for q in chained_prompts:
+            res = extract_risk_signals(q)
+            self.assertFalse(res.low_risk_certified, f"Chained action leaked L0: {q} ({res.matched_rules})")
+            self.assertEqual(res.inferred_floor_tier, "L2", f"Expected L2 floor for: {q}")
+
     def test_caller_all_false_cannot_downgrade_high_risk_even_with_new_task_id(self) -> None:
         """D-04 (Probe D defense): Switching to a new valid task_id with ALL_FALSE on high-risk text still yields L2."""
         with tempfile.TemporaryDirectory() as tmp:

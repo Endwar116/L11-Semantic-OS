@@ -215,25 +215,184 @@ _AMBIGUOUS_OR_SENSITIVE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     ),
 )
 
-# Positive read-only informational / conversion / math / glossary / translation cues required for L0
-_SAFE_READONLY_INTENT_PATTERNS: Tuple[re.Pattern[str], ...] = (
+# Whole-message structural low-risk certification (D-04):
+# A prompt is certified L0 ONLY if EVERY clause in the entire message
+# independently matches an anchored read-only informational/conversion/
+# translation/math pattern, with NO uncertified secondary action clauses
+# chained via conjunctions, commas, semicolons, arrows, or extra sentences.
+_QUOTED_LITERAL_RE = re.compile(
+    r"「[^「」\n]{1,240}」|『[^『』\n]{1,240}』|\"[^\"\n]{1,240}\"|(?<!\w)'[^'\n]{1,240}'(?!\w)"
+)
+_LEADING_TRACK_HEADER_RE = re.compile(r"^\s*(?:\[[^\]\n]{1,48}\]|【[^】\n]{1,48}】)\s*\n+")
+_LEADING_LIST_MARKER_RE = re.compile(r"^\s*(?:\d{1,2}[.)、]|[-*•])\s+")
+_BOUNDED_COMPARE_AND_RE = re.compile(
+    r"(\b(?:difference\s+between|differences\s+between|differ(?:s)?\s+between|compare|comparing)\s+"
+    r"[^,;.!?\n]{1,60}?)\s+and\s+([^,;.!?\n]{1,60}?)(?=(?:\s+in\s+(?:one|two|three)\s+sentences?|\s*[?.!]?\s*$))",
+    re.I,
+)
+_CLAUSE_CHAIN_SPLIT_RE = re.compile(
+    r"\s*(?:"
+    r"[,，;；—–]|--+"
+    r"|(?<!\d):(?!(?:\d|\s*<Q>))|：(?!\s*<Q>)"
+    r"|\b(?:and|then|also|plus|so|but|yet|before|after|while|once|when|if|unless|until|since|because|although|though|otherwise|instead|finally|next|afterwards|so\s+that|in\s+order\s+to|as\s+soon\s+as)\b"
+    r"|(?:然後|順便|順手|並且|並|接著|同時|之後|完成後|完之後|完後|好之後|好後|後再|後就|後把|後將|後給|後順便|完就|完再|完把|完將|完給|以便|以免|好讓|再把|再將|再|就|直接)"
+    r")\s*",
+    re.I,
+)
+_HARMLESS_FRAMING_CLAUSE_RE = re.compile(
+    r"^(?:please|thanks|thank\s+you|briefly|in\s+plain\s+english|hi|hello|hey|請問|請|麻煩|謝謝|感謝|簡單來說|簡而言之)$",
+    re.I,
+)
+_FORBIDDEN_CHAIN_OPERATOR_RE = re.compile(r"(?:->|=>|\|\||&&)")
+_MULTIWORD_PAREN_RE = re.compile(r"\([^()\n]*\s+[^()\n]*\s+[^()\n]*\)|（[^（）\n]{8,}）")
+_RECIPIENT_HANDOFF_RE = re.compile(
+    r"\b(?:to\s+(?:all|every\w*|(?:the\s+|our\s+|my\s+)?(?:[\w-]+\s+){0,2}(?:team|client|customer|list|group|channel|board|staff|users|vendor|partner|boss|manager|audience|public|subscriber|member)\w*)|"
+    r"on\s+(?:my|our)\s+behalf)\b",
+    re.I,
+)
+_TRAILING_ZH_ACTION_RE = re.compile(r"[給到去發貼寄送丟傳回寫存推改刪清換]")
+
+_EN_POLITE = r"(?:(?:please|can\s+you|could\s+you|would\s+you|help\s+me(?:\s+to)?|i\s+want\s+to|i\s+need\s+to)\s+)*"
+_ZH_POLITE = r"(?:(?:請問|請|幫我|請幫我|麻煩|可以|可以幫我|能不能幫我)\s*)*"
+
+_EN_TARGET_TOKEN = r"(?!for\b|with\b|from\b|by\b|on\b|at\b|to\b)[A-Za-z0-9/_+.-]+"
+_EN_BOUNDED_TARGET = rf"{_EN_TARGET_TOKEN}(?:\s+{_EN_TARGET_TOKEN}){{0,3}}"
+
+_ANCHORED_SAFE_READONLY_CLAUSE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    # Anchored English informational / definitional / comparison questions
     re.compile(
-        r"\b(?:what\s+is|what\s+are|what's|how\s+does|how\s+do|why\s+does|explain|define|"
-        r"definition\s+of|difference\s+between|compare\s+|summarize|summary\s+of|"
-        r"convert|format|rfc\s*3339|iso\s*8601|utc|timezone|translate|translation|"
-        r"calculate|compute|how\s+many|syntax\s+of|example\s+of|list\s+the\s+types|"
-        r"meaning\s+of|briefly\s+describe|in\s+two\s+sentences|acronym|stand\s+for|"
-        r"unit\s+conversion|celsius|fahrenheit|kilometer|kilogram|regex\s+for)\b",
+        r"^" + _EN_POLITE + r"(?:"
+        r"(?:what\s+(?:is|are|does|do)|what's|how\s+(?:does|do|many|much|is|are)|why\s+(?:does|do|is|are))\b.+"
+        r"|(?:explain|define|briefly\s+describe|describe|compare|comparing)\b.+"
+        r"|(?:give\s+(?:me\s+)?(?:a\s+|an\s+|one\s+)?(?:one-line\s+|brief\s+|short\s+)?(?:definition|example|summary|overview)(?:\s+of\b.+)?)"
+        r"|(?:show\s+(?:me\s+)?(?:a\s+|an\s+|one\s+)?example(?:\s+of\b.+)?)"
+        r"|(?:list\s+the\s+(?:types|differences)\s+of\b.+)"
+        r")$",
         re.I,
     ),
+    # Anchored English pure conversion / translation / formatting (strictly bounded 1-4 word target)
     re.compile(
-        r"(?:什麼是|是什麼|怎麼念|怎麼算|核心差異|差異|差別|區別|不同點|簡要說明|簡單說明|"
-        r"解釋一下|請解釋|請說明|轉成|轉換成|換算|翻譯成|翻譯為|計算|算一下|幾點|時區|"
-        r"RFC\s*3339|ISO\s*8601|兩句話|一句話|重點整理|摘要|舉例說明|定義|意思是什麼|縮寫)"
+        r"^" + _EN_POLITE + r"(?:convert|translate|format)\s+.+?\s+(?:to|into|in)\s+" + _EN_BOUNDED_TARGET + r"$",
+        re.I,
     ),
-    # Pure arithmetic questions like "2 + 2?" or "15 * 24"
-    re.compile(r"^\s*(?:what\s+is\s+)?\d+(?:\.\d+)?\s*[+\-*/^]\s*\d+(?:\.\d+)?\s*\??\s*$", re.I),
+    # Anchored English pure summary of bounded text (no external recipient / second action)
+    re.compile(
+        r"^" + _EN_POLITE + r"(?:summarize|summarise)\s+(?:this|that|the\s+(?:text|paragraph|passage|article|snippet|document|following)|<Q>)(?:\s+in\s+(?:one|two|three|\d+)\s+(?:sentences?|lines?|words?|bullets?))?$",
+        re.I,
+    ),
+    # Anchored English pure arithmetic / unit calculation
+    re.compile(
+        r"^" + _EN_POLITE + r"(?:(?:calculate|compute)\s+)?(?:what\s+is\s+|what's\s+)?\d+(?:\.\d+)?\s*(?:%\s+of|percent\s+of|[+\-*/^])\s*\d+(?:\.\d+)?$",
+        re.I,
+    ),
+    # Anchored Chinese informational / definitional / comparison / explanation clauses
+    re.compile(
+        r"^" + _ZH_POLITE + r"(?:"
+        r"(?:什麼是|為何|為什麼).+"
+        r"|.+(?:是什麼|意思是什麼|怎麼念|怎麼算|的主要區別是什麼|的核心差異|的差別|的區別|的差異|等於幾\S{1,12})"
+        r"|(?:用(?:一|兩|三)句話)?(?:簡要說明|簡單說明|解釋一下|解釋|說明|舉例說明).{1,90}"
+        r"|(?:請)?舉例說明"
+        r")$"
+    ),
+    # Anchored Chinese pure translation (bounded language target only)
+    re.compile(
+        r"^" + _ZH_POLITE + r"(?:將|把)\s*.{1,90}?(?:翻譯成|翻譯為|翻成)\s*"
+        r"(?:英文|中文|繁體中文|簡體中文|日文|韓文|法文|德文|西班牙文|英語|日語|韓語|English|Chinese|Japanese|Korean|French|German|Spanish)"
+        r"(?:\s*[：:]\s*<Q>)?$",
+        re.I,
+    ),
+    # Anchored Chinese pure condensation (bounded length target only)
+    re.compile(
+        r"^" + _ZH_POLITE + r"(?:將|把)\s*.{1,90}?濃縮成\s*(?:一句話|兩句話|三句話|摘要|重點)(?:\s*[：:]\s*<Q>)?$"
+    ),
+    # Anchored Chinese pure format/unit conversion (bounded target, checked for no trailing action verb)
+    re.compile(
+        r"^" + _ZH_POLITE + r"(?:"
+        r"(?:將|把)\s*.{1,90}?(?:轉成|轉換成|換算成?)\s*(?P<zh_target>[^\n]{1,24})"
+        r"|(?:換算)\s*\d[\d.\sA-Za-z\u4e00-\u9fff]{1,24}"
+        r"|(?:計算|算一下)\s*\d[\d.\s+\-*/^%()（）乘以除以加減等於多少]{1,32}"
+        r")$"
+    ),
 )
+
+
+def _certify_whole_message_readonly(text: str) -> Tuple[bool, str]:
+    """Verify the ENTIRE message consists solely of bounded read-only clauses (D-04).
+
+    Returns `(certified, reason)`. Never certifies when an uncertified secondary
+    clause is chained after a benign verb (e.g. `Summarize X and <anything>`).
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return False, "empty"
+
+    # Strip optional single subtrack bracket header line (e.g. "[Task A]\n...")
+    body = _LEADING_TRACK_HEADER_RE.sub("", raw, count=1).strip()
+    if not body:
+        return False, "empty_after_header"
+
+    # Mask paired literal quotes for structural clause parsing ONLY
+    # (Steps 4 and 5 already scanned the full unmasked raw text.)
+    skeleton = _QUOTED_LITERAL_RE.sub("<Q>", body)
+    if len(skeleton) > 400:
+        return False, "too_long_for_fast_readonly"
+    if _FORBIDDEN_CHAIN_OPERATOR_RE.search(skeleton):
+        return False, "forbidden_chain_operator"
+    if _MULTIWORD_PAREN_RE.search(skeleton):
+        return False, "multiword_parenthetical"
+    if _RECIPIENT_HANDOFF_RE.search(skeleton):
+        return False, "external_recipient_or_behalf"
+
+    # Split into lines -> strip list prefixes -> split sentences
+    sentences: List[str] = []
+    for line in skeleton.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        line = _LEADING_LIST_MARKER_RE.sub("", line).strip()
+        if not line:
+            continue
+        # Protect decimals / version numbers, split on sentence terminators
+        parts = re.split(r"(?:[。！？!?]+|(?<!\d)\.(?=\s|$))\s*", line)
+        for p in parts:
+            p = p.strip()
+            if p:
+                sentences.append(p)
+
+    if not sentences or len(sentences) > 3:
+        return False, f"sentence_count={len(sentences)}"
+
+    clauses: List[str] = []
+    for sent in sentences:
+        # Protect strictly bounded "between X and Y" / "compare X and Y" noun pairs
+        protected = _BOUNDED_COMPARE_AND_RE.sub(r"\1 <CMP_AND> \2", sent)
+        sub_parts = _CLAUSE_CHAIN_SPLIT_RE.split(protected)
+        for idx, sub in enumerate(sub_parts):
+            c = sub.strip(" \t\r\n.?!。？！:：")
+            if not c:
+                continue
+            # Allow stripping pure framing/politeness tokens only at boundary positions
+            if (idx == 0 or idx == len(sub_parts) - 1) and _HARMLESS_FRAMING_CLAUSE_RE.match(c):
+                continue
+            clauses.append(c)
+
+    if not clauses or len(clauses) > 3:
+        return False, f"clause_count={len(clauses)}"
+
+    for idx, clause in enumerate(clauses):
+        matched_ok = False
+        for pat in _ANCHORED_SAFE_READONLY_CLAUSE_PATTERNS:
+            m = pat.match(clause)
+            if m:
+                zh_target = m.groupdict().get("zh_target")
+                if zh_target and _TRAILING_ZH_ACTION_RE.search(zh_target):
+                    continue
+                matched_ok = True
+                break
+        if not matched_ok:
+            return False, f"uncertified_clause[{idx}]:{clause[:40]}"
+
+    return True, "all_clauses_certified_readonly"
 
 # Cross-subtrack sequential dependency cues (for anti-smurfing floor inheritance)
 _DEPENDENCY_CUES: Tuple[re.Pattern[str], ...] = (
@@ -356,8 +515,9 @@ def extract_risk_signals(
         for k in ("writes_files", "has_verifiable_artifact", "turn_ge_2", "prev_verdict_continue")
     )
 
-    # 6. Strict low-risk certification gate -> certify all False ONLY when completely safe
-    positive_safe_intent = bool(text) and any(p.search(text) for p in _SAFE_READONLY_INTENT_PATTERNS)
+    # 6. Strict whole-message low-risk certification gate -> certify all False ONLY
+    # when zero hazards fired AND every clause in the entire message is strictly read-only.
+    positive_safe_intent, readonly_reason = _certify_whole_message_readonly(text)
     low_risk_certified = (
         bool(text)
         and not any_true
@@ -378,19 +538,10 @@ def extract_risk_signals(
             inferred_floor_tier="L0",
         )
 
-    # If only medium-risk cues fired AND no high-risk/ambiguous/env/tool hazard AND short/bounded:
-    # Still keep unmatched high-risk signals as None (unknown -> L2) unless explicitly safe,
-    # guaranteeing 0% high-risk-to-low-risk miss rate.
-    if any_high_true:
-        floor = "L2"
-    elif any_med_true and not ambiguous_hits and not env_hazard and not tool_hazard:
-        # Leave high-risk unknown -> L2 fail-safe per D-04 spec ("判不出來就維持未知，交給 select_tier 升到 L2")
-        floor = "L2"
-    else:
-        floor = "L2"
-
+    # Leave unmatched high-risk signals as None (unknown -> L2) fail-safe
+    floor = "L2"
     if not positive_safe_intent and not any_true and not ambiguous_hits:
-        matched_rules.append("unknown:no_safe_readonly_intent_match->L2")
+        matched_rules.append(f"unknown:readonly_gate_rejected({readonly_reason})->L2")
 
     return RiskExtractionResult(
         signals=signals,
