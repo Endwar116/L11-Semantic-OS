@@ -116,12 +116,34 @@ class TrustedProviderRegistry:
         return self
 
     @staticmethod
-    def _extract_host(base_url: Optional[str]) -> Optional[str]:
+    def _validate_endpoint_url(base_url: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+        """Validate `base_url` strictly and return `(host, rejection_reason)`.
+
+        Requires `https` scheme and rejects backslashes (`\\`), `@` (userinfo),
+        whitespace, or missing hostname so parser differentials cannot spoof a
+        trusted endpoint host (D-12).
+        """
         if not base_url:
-            return None
-        parsed = urllib.parse.urlparse(str(base_url).strip())
+            return None, None
+        raw = str(base_url)
+        if any(ch.isspace() for ch in raw) or "\\" in raw or "@" in raw:
+            return None, "unverified:malformed_endpoint"
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.username is not None or parsed.password is not None:
+            return None, "unverified:malformed_endpoint"
         host = (parsed.hostname or "").lower()
-        return host or None
+        if not host:
+            return None, "unverified:malformed_endpoint"
+        if parsed.scheme.lower() != "https":
+            return host, "unverified:non_https_endpoint"
+        return host, None
+
+    @staticmethod
+    def _extract_host(base_url: Optional[str]) -> Optional[str]:
+        host, reason = TrustedProviderRegistry._validate_endpoint_url(base_url)
+        if reason is not None:
+            return None
+        return host
 
     @staticmethod
     def _prefix_matches(candidate: str, prefix: str) -> bool:
@@ -165,11 +187,19 @@ class TrustedProviderRegistry:
             entry = self._registered_providers.get(id(provider_or_model))
             explicit_entry = entry[1] if (entry is not None and entry[0] is provider_or_model) else None
 
-        host = self._extract_host(url)
-        ep_fam = self._endpoint_families.get(host) if host else None
+        host, url_rejection = self._validate_endpoint_url(url)
+        ep_fam = self._endpoint_families.get(host) if (host and url_rejection is None) else None
         model_fam = self._lookup_model_family(model)
 
         if explicit_entry is not None:
+            if url_rejection is not None:
+                return ProviderIdentity(
+                    family=explicit_entry,
+                    verified=False,
+                    source=url_rejection,
+                    model=model,
+                    endpoint_host=host,
+                )
             if ep_fam and ep_fam != explicit_entry:
                 return ProviderIdentity(
                     family=ep_fam,
@@ -182,6 +212,15 @@ class TrustedProviderRegistry:
                 family=explicit_entry,
                 verified=True,
                 source="registry:explicit_provider",
+                model=model,
+                endpoint_host=host,
+            )
+
+        if url_rejection is not None:
+            return ProviderIdentity(
+                family=model_fam or reported or "unknown",
+                verified=False,
+                source=url_rejection,
                 model=model,
                 endpoint_host=host,
             )

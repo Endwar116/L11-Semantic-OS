@@ -510,6 +510,7 @@ class TestSICJS41Chain(unittest.TestCase):
                     "sic:owner",
                     "sic:passed_review_of",
                     "sic:references",
+                    "sic:REFERENCES",
                 )
             ]
             res = rt.run(RunRequest(message="Allowlist check", task_id="LOS-AL-1", relation_links=links))

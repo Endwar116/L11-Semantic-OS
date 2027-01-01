@@ -351,6 +351,17 @@ class TestPhase4ProviderRegistryD12(unittest.TestCase):
         self.assertFalse(id_evil.verified)
         self.assertEqual(id_evil.source, "unverified:untrusted_endpoint")
 
+        # Backslash, @, whitespace, and plaintext HTTP -> MUST all be verified=False!
+        for bad_url, expected_src in (
+            ("https://evil.example\\@api.openai.com/v1", "unverified:malformed_endpoint"),
+            ("https://api.openai.com@evil.example/v1", "unverified:malformed_endpoint"),
+            ("https://api.openai.com/v1 ", "unverified:malformed_endpoint"),
+            ("http://api.openai.com/v1", "unverified:non_https_endpoint"),
+        ):
+            id_bad = reg.resolve("gpt-4o", base_url=bad_url)
+            self.assertFalse(id_bad.verified, f"Should reject {bad_url}: {id_bad}")
+            self.assertEqual(id_bad.source, expected_src)
+
         # Boundary prefix check: o3000-anything must NOT match o3!
         id_o3000 = reg.resolve("o3000-anything")
         self.assertFalse(id_o3000.verified)

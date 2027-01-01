@@ -86,7 +86,18 @@ def _ordered_packet(packet: Dict[str, Any]) -> Dict[str, Any]:
 
 
 class SICJSChainLedger:
-    """Append-only, fail-closed SIC-JS 4.1 hash-chained ledger."""
+    """Append-only, fail-closed SIC-JS 4.1 hash-chained ledger.
+
+    Concurrency guarantee:
+      - In-process multi-thread safety (including multiple `SICJSChainLedger`
+        instances pointing at the same file) is enforced via a process-wide
+        per-path `threading.Lock`.
+      - Cross-process safety (concurrent OS processes minting subtrack IDs or
+        appending packets to the same ledger file) relies on POSIX `fcntl.flock`
+        and is guaranteed on **POSIX platforms (Linux/macOS) ONLY**. On
+        non-POSIX platforms where `fcntl` is unavailable, only single-process
+        writers are supported.
+    """
 
     def __init__(
         self,
@@ -124,7 +135,7 @@ class SICJSChainLedger:
 
     @contextlib.contextmanager
     def _acquire_ledger_lock(self) -> Iterator[None]:
-        """Acquire both process-wide thread lock and OS file lock (`fcntl.flock`) for cross-process safety."""
+        """Acquire process-wide thread lock + POSIX `fcntl.flock` file lock (cross-process safe on POSIX only)."""
         with self._path_thread_lock:
             parent = os.path.dirname(self._lock_path)
             if parent:
@@ -387,7 +398,7 @@ class SICJSChainLedger:
 
             accepted.append(
                 {
-                    "type": ltype,
+                    "type": ltype.lower(),
                     "target_ref": target,
                     "target_type": ttype,
                     "source_ref": src,
