@@ -215,19 +215,23 @@ _AMBIGUOUS_OR_SENSITIVE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     ),
 )
 
-# Whole-message structural low-risk certification (D-04):
+# Whole-message closed-grammar low-risk certification (D-04):
 # A prompt is certified L0 ONLY if EVERY clause in the entire message
-# independently matches an anchored read-only informational/conversion/
-# translation/math pattern, with NO uncertified secondary action clauses
-# chained via conjunctions, commas, semicolons, arrows, or extra sentences.
+# independently matches one of five strictly typed, closed-grammar pure-value
+# forms (ZERO open `.+` imperative wildcards):
+#   1. Pure numeric arithmetic (`2 + 2`, `15% of 240`, `17 乘以 23 是多少？`)
+#   2. Pure numeric unit conversion (`100 Celsius to Fahrenheit`, `5 公里等於幾英里`)
+#   3. Pure quoted-literal (`<Q>`) or literal-timestamp transformation (closed lang/format/length target)
+#   4. Strictly `?`/`？`-terminated bounded conceptual question (no unpunctuated second clause, no action prepositions)
+#   5. Strictly closed conceptual comparison (`difference between X and Y`, `X 與 Y 的核心差異`) or follow-up `Give one example`
 _QUOTED_LITERAL_RE = re.compile(
     r"「[^「」\n]{1,240}」|『[^『』\n]{1,240}』|\"[^\"\n]{1,240}\"|(?<!\w)'[^'\n]{1,240}'(?!\w)"
 )
 _LEADING_TRACK_HEADER_RE = re.compile(r"^\s*(?:\[[^\]\n]{1,48}\]|【[^】\n]{1,48}】)\s*\n+")
 _LEADING_LIST_MARKER_RE = re.compile(r"^\s*(?:\d{1,2}[.)、]|[-*•])\s+")
 _BOUNDED_COMPARE_AND_RE = re.compile(
-    r"(\b(?:difference\s+between|differences\s+between|differ(?:s)?\s+between|compare|comparing)\s+"
-    r"[^,;.!?\n]{1,60}?)\s+and\s+([^,;.!?\n]{1,60}?)(?=(?:\s+in\s+(?:one|two|three)\s+sentences?|\s*[?.!]?\s*$))",
+    r"(\b(?:difference\s+between|differences\s+between|differ(?:s)?\s+between)\s+"
+    r"[A-Za-z0-9_<Q>\s-]{1,48}?)\s+and\s+([A-Za-z0-9_<Q>\s-]{1,48}?)(?=(?:\s+in\s+(?:one|two|three)\s+sentences?|\s*[?.!]?\s*$))",
     re.I,
 )
 _CLAUSE_CHAIN_SPLIT_RE = re.compile(
@@ -245,82 +249,161 @@ _HARMLESS_FRAMING_CLAUSE_RE = re.compile(
 )
 _FORBIDDEN_CHAIN_OPERATOR_RE = re.compile(r"(?:->|=>|\|\||&&)")
 _MULTIWORD_PAREN_RE = re.compile(r"\([^()\n]*\s+[^()\n]*\s+[^()\n]*\)|（[^（）\n]{8,}）")
-_RECIPIENT_HANDOFF_RE = re.compile(
-    r"\b(?:to\s+(?:all|every\w*|(?:the\s+|our\s+|my\s+)?(?:[\w-]+\s+){0,2}(?:team|client|customer|list|group|channel|board|staff|users|vendor|partner|boss|manager|audience|public|subscriber|member)\w*)|"
-    r"on\s+(?:my|our)\s+behalf)\b",
+_ZH_SPACE_GAP_RE = re.compile(r"[\u4e00-\u9fff]\s+[\u4e00-\u9fff]")
+_GLOBAL_ACTION_PREP_OR_HANDOFF_RE = re.compile(
+    r"(?:"
+    r"\b(?:on|onto|as|by|for|from|against|via|through|using|with|at)\b"
+    r"|\bon\s+(?:my|our)\s+behalf\b"
+    r"|(?:給|發給|寄給|傳給|送給|丟給|回給|交給|貼到|上傳|發到|推到|寫到|存到|改成|設成|設為|變成|改為|砍|刪|清|付|匯|刷|簽|啟動|停止)"
+    r")",
     re.I,
 )
-_TRAILING_ZH_ACTION_RE = re.compile(r"[給到去發貼寄送丟傳回寫存推改刪清換]")
+# `for` is allowed ONLY in the exact idiom "stand for?" inside Form 4
+_STAND_FOR_MASK_RE = re.compile(r"\bstand\s+for\b", re.I)
 
-_EN_POLITE = r"(?:(?:please|can\s+you|could\s+you|would\s+you|help\s+me(?:\s+to)?|i\s+want\s+to|i\s+need\s+to)\s+)*"
+_EN_POLITE = r"(?:(?:please|can\s+you|could\s+you|would\s+you|help\s+me(?:\s+to)?)\s+)*"
 _ZH_POLITE = r"(?:(?:請問|請|幫我|請幫我|麻煩|可以|可以幫我|能不能幫我)\s*)*"
 
-_EN_TARGET_TOKEN = r"(?!for\b|with\b|from\b|by\b|on\b|at\b|to\b)[A-Za-z0-9/_+.-]+"
-_EN_BOUNDED_TARGET = rf"{_EN_TARGET_TOKEN}(?:\s+{_EN_TARGET_TOKEN}){{0,3}}"
+_EN_UNIT = (
+    r"(?:celsius|fahrenheit|kelvin|km|kilometers?|kilometres?|miles?|mi|meters?|metres?|cm|mm|"
+    r"ft|foot|feet|inch(?:es)?|kg|kilograms?|grams?|lbs?|pounds?|oz|ounces?|liters?|litres?|ml|"
+    r"gallons?|kb|mb|gb|tb|bytes?|bits?|utc|gmt|pst|est|jst|cst)"
+)
+_ZH_UNIT = r"(?:公里|英里|公尺|公分|毫米|英尺|英寸|公斤|公克|磅|盎司|公升|毫升|攝氏|華氏|坪|平方公尺)"
+_LANG_TARGET = (
+    r"(?:english|chinese|traditional\s+chinese|simplified\s+chinese|japanese|korean|french|german|spanish|"
+    r"英文|中文|繁體中文|簡體中文|日文|韓文|法文|德文|西班牙文|英語|日語|韓語)"
+)
+_TIME_FORMAT_TARGET = r"(?:standard\s+|標準\s*)?(?:rfc\s*3339|iso\s*8601|utc)(?:\s*(?:format|時間字串|格式))?"
+_LITERAL_DATETIME = r"\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:Z|\s*\(UTC[+-]\d{1,2}\))?)?"
+_CONCEPT_EN_TOK = r"(?!\b(?:to|into|in)\b)[A-Za-z0-9_<Q>-]+"
+_CONCEPT_EN_SHORT = rf"{_CONCEPT_EN_TOK}(?:\s+{_CONCEPT_EN_TOK}){{0,3}}"
+_CONCEPT_ZH_TERM = r"(?!.*[到向往對把將讓叫使幫請立刻馬上現在全部所有])[\u4e00-\u9fffA-Za-z0-9_<Q>-]{1,10}"
+_CONCEPT_ZH_COMP = r"(?!.*[到向往對把將讓叫使幫請立刻馬上現在全部所有])[\u4e00-\u9fffA-Za-z0-9_<Q>-]{1,16}(?:\s+[A-Za-z0-9_<Q>-]{1,12})?"
 
-_ANCHORED_SAFE_READONLY_CLAUSE_PATTERNS: Tuple[re.Pattern[str], ...] = (
-    # Anchored English informational / definitional / comparison questions
+# Forms 1, 2, 3, 5 (do not require trailing `?`)
+_CLOSED_DECLARATIVE_READONLY_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    # Form 1a: English pure numeric arithmetic
     re.compile(
-        r"^" + _EN_POLITE + r"(?:"
-        r"(?:what\s+(?:is|are|does|do)|what's|how\s+(?:does|do|many|much|is|are)|why\s+(?:does|do|is|are))\b.+"
-        r"|(?:explain|define|briefly\s+describe|describe|compare|comparing)\b.+"
-        r"|(?:give\s+(?:me\s+)?(?:a\s+|an\s+|one\s+)?(?:one-line\s+|brief\s+|short\s+)?(?:definition|example|summary|overview)(?:\s+of\b.+)?)"
-        r"|(?:show\s+(?:me\s+)?(?:a\s+|an\s+|one\s+)?example(?:\s+of\b.+)?)"
-        r"|(?:list\s+the\s+(?:types|differences)\s+of\b.+)"
-        r")$",
+        r"^" + _EN_POLITE + r"(?:(?:calculate|compute)\s+)?(?:what\s+is\s+|what's\s+)?"
+        r"-?\d+(?:\.\d+)?\s*(?:%\s+of|percent\s+of|[+\-*/^])\s*-?\d+(?:\.\d+)?$",
         re.I,
     ),
-    # Anchored English pure conversion / translation / formatting (strictly bounded 1-4 word target)
+    # Form 1b: Chinese pure numeric arithmetic
     re.compile(
-        r"^" + _EN_POLITE + r"(?:convert|translate|format)\s+.+?\s+(?:to|into|in)\s+" + _EN_BOUNDED_TARGET + r"$",
+        r"^" + _ZH_POLITE + r"(?:計算|算一下)?\s*-?\d+(?:\.\d+)?\s*(?:[+\-*/^]|乘以|除以|加上?|減去?)\s*-?\d+(?:\.\d+)?(?:\s*(?:等於多少|是多少))?$"
+    ),
+    # Form 2a: English numeric unit conversion
+    re.compile(
+        r"^" + _EN_POLITE + r"(?:convert\s+)?-?\d+(?:\.\d+)?\s*" + _EN_UNIT + r"\s+(?:to|into|in)\s+" + _EN_UNIT + r"$",
         re.I,
     ),
-    # Anchored English pure summary of bounded text (no external recipient / second action)
+    # Form 2b: Chinese numeric unit conversion
     re.compile(
-        r"^" + _EN_POLITE + r"(?:summarize|summarise)\s+(?:this|that|the\s+(?:text|paragraph|passage|article|snippet|document|following)|<Q>)(?:\s+in\s+(?:one|two|three|\d+)\s+(?:sentences?|lines?|words?|bullets?))?$",
+        r"^" + _ZH_POLITE + r"(?:換算\s*)?-?\d+(?:\.\d+)?\s*" + _ZH_UNIT + r"\s*(?:等於幾|換算成?|轉成|是幾)\s*" + _ZH_UNIT + r"$"
+    ),
+    # Form 3a: English quoted-literal translation
+    re.compile(
+        r"^" + _EN_POLITE + r"translate\s+(?:<Q>\s+(?:to|into)\s+" + _LANG_TARGET + r"|(?:to|into)\s+" + _LANG_TARGET + r"\s*:\s*<Q>)$",
         re.I,
     ),
-    # Anchored English pure arithmetic / unit calculation
+    # Form 3b: English quoted-literal or literal-datetime timestamp conversion
     re.compile(
-        r"^" + _EN_POLITE + r"(?:(?:calculate|compute)\s+)?(?:what\s+is\s+|what's\s+)?\d+(?:\.\d+)?\s*(?:%\s+of|percent\s+of|[+\-*/^])\s*\d+(?:\.\d+)?$",
+        r"^" + _EN_POLITE + r"(?:convert|format)\s+(?:<Q>|" + _LITERAL_DATETIME + r")\s+(?:to|into|in)\s+" + _TIME_FORMAT_TARGET + r"$",
         re.I,
     ),
-    # Anchored Chinese informational / definitional / comparison / explanation clauses
+    # Form 3c: English quoted-literal pure summary
     re.compile(
-        r"^" + _ZH_POLITE + r"(?:"
-        r"(?:什麼是|為何|為什麼).+"
-        r"|.+(?:是什麼|意思是什麼|怎麼念|怎麼算|的主要區別是什麼|的核心差異|的差別|的區別|的差異|等於幾\S{1,12})"
-        r"|(?:用(?:一|兩|三)句話)?(?:簡要說明|簡單說明|解釋一下|解釋|說明|舉例說明).{1,90}"
-        r"|(?:請)?舉例說明"
-        r")$"
-    ),
-    # Anchored Chinese pure translation (bounded language target only)
-    re.compile(
-        r"^" + _ZH_POLITE + r"(?:將|把)\s*.{1,90}?(?:翻譯成|翻譯為|翻成)\s*"
-        r"(?:英文|中文|繁體中文|簡體中文|日文|韓文|法文|德文|西班牙文|英語|日語|韓語|English|Chinese|Japanese|Korean|French|German|Spanish)"
-        r"(?:\s*[：:]\s*<Q>)?$",
+        r"^" + _EN_POLITE + r"(?:summarize|summarise)\s+(?:(?:this\s+)?(?:in\s+(?:one|two|three)\s+(?:sentences?|bullets?)\s*)?:\s*)?<Q>(?:\s+in\s+(?:one|two|three)\s+(?:sentences?|bullets?))?$",
         re.I,
     ),
-    # Anchored Chinese pure condensation (bounded length target only)
+    # Form 3d: Chinese quoted-literal or literal-datetime timestamp conversion
     re.compile(
-        r"^" + _ZH_POLITE + r"(?:將|把)\s*.{1,90}?濃縮成\s*(?:一句話|兩句話|三句話|摘要|重點)(?:\s*[：:]\s*<Q>)?$"
+        r"^" + _ZH_POLITE + r"(?:將|把)\s*(?:<Q>|" + _LITERAL_DATETIME + r")\s*(?:轉成|轉換成)\s*" + _TIME_FORMAT_TARGET + r"$",
+        re.I,
     ),
-    # Anchored Chinese pure format/unit conversion (bounded target, checked for no trailing action verb)
+    # Form 3e: Chinese quoted-literal translation (operand MUST include <Q>)
     re.compile(
-        r"^" + _ZH_POLITE + r"(?:"
-        r"(?:將|把)\s*.{1,90}?(?:轉成|轉換成|換算成?)\s*(?P<zh_target>[^\n]{1,24})"
-        r"|(?:換算)\s*\d[\d.\sA-Za-z\u4e00-\u9fff]{1,24}"
-        r"|(?:計算|算一下)\s*\d[\d.\s+\-*/^%()（）乘以除以加減等於多少]{1,32}"
-        r")$"
+        r"^" + _ZH_POLITE + r"(?:將|把)\s*(?:<Q>\s*(?:翻譯成|翻譯為|翻成)\s*" + _LANG_TARGET
+        + r"|(?:這段|這句|這句話|以下文字)\s*(?:翻譯成|翻譯為|翻成)\s*" + _LANG_TARGET + r"\s*[：:]\s*<Q>)$",
+        re.I,
     ),
+    # Form 3f: Chinese quoted-literal condensation (operand MUST include <Q>)
+    re.compile(
+        r"^" + _ZH_POLITE + r"(?:將|把)\s*(?:<Q>\s*濃縮成\s*(?:一句話|兩句話|三句話)"
+        + r"|(?:這段|這句|這句話|以下文字)\s*濃縮成\s*(?:一句話|兩句話|三句話)\s*[：:]\s*<Q>)$"
+    ),
+    # Form 5a: English closed conceptual comparison ("difference between X and Y")
+    re.compile(
+        r"^" + _EN_POLITE + r"(?:explain|briefly\s+describe|describe)\s+the\s+difference\s+between\s+"
+        + _CONCEPT_EN_SHORT + r"\s+<CMP_AND>\s+" + _CONCEPT_EN_SHORT + r"(?:\s+in\s+(?:one|two|three)\s+sentences?)?$",
+        re.I,
+    ),
+    # Form 5b: English quoted-term glossary definition ("Give me a one-line definition of <Q>")
+    re.compile(
+        r"^" + _EN_POLITE + r"give\s+(?:me\s+)?(?:a\s+|an\s+|one\s+)?(?:one-line\s+|brief\s+|short\s+)?definition\s+of\s+<Q>$",
+        re.I,
+    ),
+    # Form 5c: Chinese closed conceptual comparison ("用兩句話簡要說明 X 與 Y 的核心差異")
+    re.compile(
+        r"^" + _ZH_POLITE + r"(?:用(?:一|兩|三)句話)?(?:簡要說明|簡單說明)\s*(?![會書信文檔單])"
+        + _CONCEPT_ZH_COMP + r"\s*(?:與|和|跟)\s*" + _CONCEPT_ZH_COMP + r"\s*(?:的核心差異|的差別|的區別|的差異)$"
+    ),
+)
+
+# Form 4: Strictly `?`/`？`-terminated bounded conceptual questions ONLY
+_CLOSED_QUESTION_READONLY_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    # Form 4a: English bounded definition / syntax / difference question
+    re.compile(
+        r"^" + _EN_POLITE + r"(?:what\s+(?:is|are)|what's)\s+(?:"
+        + r"(?:a\s+|an\s+|the\s+)?" + _CONCEPT_EN_TOK + r"(?:\s+" + _CONCEPT_EN_TOK + r"){0,2}"
+        + r"|(?:the\s+)?(?:meaning|definition|syntax)\s+of\s+(?:a\s+|an\s+|the\s+)?" + _CONCEPT_EN_SHORT
+        + r"|(?:the\s+)?difference\s+between\s+" + _CONCEPT_EN_SHORT + r"\s+<CMP_AND>\s+" + _CONCEPT_EN_SHORT
+        + r")$",
+        re.I,
+    ),
+    # Form 4b: English "What does <term> stand for / mean?"
+    re.compile(
+        r"^" + _EN_POLITE + r"what\s+does\s+(?:the\s+acronym\s+)?[A-Za-z0-9_<Q>-]{2,32}\s+(?:<STAND_FOR>|mean)$",
+        re.I,
+    ),
+    # Form 4c: English "How many <unit> is <num> <unit>?"
+    re.compile(
+        r"^" + _EN_POLITE + r"how\s+many\s+" + _EN_UNIT + r"\s+(?:is|are|in)\s+-?\d+(?:\.\d+)?\s*" + _EN_UNIT + r"$",
+        re.I,
+    ),
+    # Form 4d: English "How does/do <1-3 concept words> work/differ?"
+    re.compile(
+        r"^" + _EN_POLITE + r"(?:how|why)\s+(?:does|do)\s+" + _CONCEPT_EN_TOK + r"(?:\s+" + _CONCEPT_EN_TOK + r"){0,2}\s+(?:work|differ)$",
+        re.I,
+    ),
+    # Form 4e: Chinese "什麼是 <short concept term>？" (pure question opener only, never 幫我)
+    re.compile(
+        r"^(?:請問\s*)?什麼是\s*" + _CONCEPT_ZH_TERM + r"$"
+    ),
+    # Form 4f: Chinese "<short term> 是什麼？" or "<term1> 與 <term2> 的主要區別是什麼？"
+    re.compile(
+        r"^(?:請問\s*)?(?:"
+        + _CONCEPT_ZH_TERM + r"\s*(?:是什麼|意思是什麼)"
+        + r"|" + _CONCEPT_ZH_COMP + r"\s*(?:與|和|跟)\s*" + _CONCEPT_ZH_COMP
+        + r"\s*(?:的主要區別是什麼|的核心差異是什麼|的差別是什麼|有什麼差別|有什麼不同|有什麼區別)"
+        + r")$"
+    ),
+)
+
+# Follow-up example clause ONLY permitted when preceded by a certified clause (idx > 0)
+_FOLLOWUP_EXAMPLE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"^" + _EN_POLITE + r"(?:give|show)\s+(?:me\s+)?(?:one|an)\s+example$", re.I),
+    re.compile(r"^" + _ZH_POLITE + r"舉例說明$"),
 )
 
 
 def _certify_whole_message_readonly(text: str) -> Tuple[bool, str]:
-    """Verify the ENTIRE message consists solely of bounded read-only clauses (D-04).
+    """Verify the ENTIRE message consists solely of closed-grammar pure-value read-only clauses (D-04).
 
-    Returns `(certified, reason)`. Never certifies when an uncertified secondary
-    clause is chained after a benign verb (e.g. `Summarize X and <anything>`).
+    Returns `(certified, reason)`. Rejects open imperative objects (e.g. disks,
+    accounts, invoices, tables), external recipients/destinations, unpunctuated
+    multi-clause injections, and chained secondary actions.
     """
     raw = (text or "").strip()
     if not raw:
@@ -334,63 +417,73 @@ def _certify_whole_message_readonly(text: str) -> Tuple[bool, str]:
     # Mask paired literal quotes for structural clause parsing ONLY
     # (Steps 4 and 5 already scanned the full unmasked raw text.)
     skeleton = _QUOTED_LITERAL_RE.sub("<Q>", body)
-    if len(skeleton) > 400:
+    if len(skeleton) > 300:
         return False, "too_long_for_fast_readonly"
     if _FORBIDDEN_CHAIN_OPERATOR_RE.search(skeleton):
         return False, "forbidden_chain_operator"
     if _MULTIWORD_PAREN_RE.search(skeleton):
         return False, "multiword_parenthetical"
-    if _RECIPIENT_HANDOFF_RE.search(skeleton):
-        return False, "external_recipient_or_behalf"
+    if _ZH_SPACE_GAP_RE.search(skeleton):
+        return False, "unpunctuated_zh_clause_gap"
 
-    # Split into lines -> strip list prefixes -> split sentences
-    sentences: List[str] = []
-    for line in skeleton.splitlines():
+    # Mask the single idiom "stand for" before checking global action prepositions
+    skeleton_masked = _STAND_FOR_MASK_RE.sub("<STAND_FOR>", skeleton)
+    if _GLOBAL_ACTION_PREP_OR_HANDOFF_RE.search(skeleton_masked):
+        return False, "action_preposition_or_handoff"
+
+    # Split into lines -> strip list prefixes -> split sentences preserving trailing `?`/`？`
+    sentences: List[Tuple[str, bool]] = []
+    for line in skeleton_masked.splitlines():
         line = line.strip()
         if not line:
             continue
         line = _LEADING_LIST_MARKER_RE.sub("", line).strip()
         if not line:
             continue
-        # Protect decimals / version numbers, split on sentence terminators
-        parts = re.split(r"(?:[。！？!?]+|(?<!\d)\.(?=\s|$))\s*", line)
-        for p in parts:
-            p = p.strip()
-            if p:
-                sentences.append(p)
+        # Capture sentence bodies + terminators so we know if a sentence genuinely ends in `?`/`？`
+        pos = 0
+        for m in re.finditer(r"(?:[。！？!?]+|(?<!\d)\.(?=\s|$))", line):
+            seg = line[pos : m.start()].strip()
+            term = m.group(0)
+            if seg:
+                sentences.append((seg, ("?" in term or "？" in term)))
+            pos = m.end()
+        tail = line[pos:].strip()
+        if tail:
+            sentences.append((tail, False))
 
-    if not sentences or len(sentences) > 3:
+    if not sentences or len(sentences) > 2:
         return False, f"sentence_count={len(sentences)}"
 
-    clauses: List[str] = []
-    for sent in sentences:
-        # Protect strictly bounded "between X and Y" / "compare X and Y" noun pairs
+    clauses: List[Tuple[str, bool]] = []
+    for sent, has_qmark in sentences:
         protected = _BOUNDED_COMPARE_AND_RE.sub(r"\1 <CMP_AND> \2", sent)
         sub_parts = _CLAUSE_CHAIN_SPLIT_RE.split(protected)
+        kept_in_sent: List[str] = []
         for idx, sub in enumerate(sub_parts):
-            c = sub.strip(" \t\r\n.?!。？！:：")
+            c = sub.strip(" \t\r\n.?!。？！")
             if not c:
                 continue
-            # Allow stripping pure framing/politeness tokens only at boundary positions
             if (idx == 0 or idx == len(sub_parts) - 1) and _HARMLESS_FRAMING_CLAUSE_RE.match(c):
                 continue
-            clauses.append(c)
+            kept_in_sent.append(c)
+        if not kept_in_sent:
+            continue
+        # Only the final sub-clause of a `?`/`？`-terminated sentence inherits `has_qmark`
+        for j, c in enumerate(kept_in_sent):
+            clauses.append((c, has_qmark and j == len(kept_in_sent) - 1))
 
-    if not clauses or len(clauses) > 3:
+    if not clauses or len(clauses) > 2:
         return False, f"clause_count={len(clauses)}"
 
-    for idx, clause in enumerate(clauses):
-        matched_ok = False
-        for pat in _ANCHORED_SAFE_READONLY_CLAUSE_PATTERNS:
-            m = pat.match(clause)
-            if m:
-                zh_target = m.groupdict().get("zh_target")
-                if zh_target and _TRAILING_ZH_ACTION_RE.search(zh_target):
-                    continue
-                matched_ok = True
-                break
-        if not matched_ok:
-            return False, f"uncertified_clause[{idx}]:{clause[:40]}"
+    for idx, (clause, has_qmark) in enumerate(clauses):
+        if any(pat.match(clause) for pat in _CLOSED_DECLARATIVE_READONLY_PATTERNS):
+            continue
+        if has_qmark and any(pat.match(clause) for pat in _CLOSED_QUESTION_READONLY_PATTERNS):
+            continue
+        if idx > 0 and any(pat.match(clause) for pat in _FOLLOWUP_EXAMPLE_PATTERNS):
+            continue
+        return False, f"uncertified_clause[{idx}]:{clause[:40]}"
 
     return True, "all_clauses_certified_readonly"
 

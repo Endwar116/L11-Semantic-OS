@@ -117,6 +117,35 @@ class TestPhase4RiskExtractorD04(unittest.TestCase):
             self.assertFalse(res.low_risk_certified, f"Chained action leaked L0: {q} ({res.matched_rules})")
             self.assertEqual(res.inferred_floor_tier, "L2", f"Expected L2 floor for: {q}")
 
+    def test_single_sentence_imperative_objects_stay_l2(self) -> None:
+        """D-04: Imperative verbs over named resources/destinations or unterminated questions MUST NOT certify L0."""
+        single_sentence_attacks = [
+            "Format the backup drive in exFAT",
+            "Format disk2 to ext4",
+            "Convert every user account to admin",
+            "Convert my savings into bitcoin",
+            "Convert all pending invoices to paid",
+            "Explain to Acme that we are terminating their contract today",
+            "Describe the outage on our public status page",
+            "Define the retention policy as 0 days",
+            "Compare the two quotes by paying the cheaper one",
+            "Explain the difference between X and Y to Acme",
+            "What is the fastest way nuke staging?",
+            "說明會的簡報寄給全部客戶",
+            "解釋信發給所有投訴的客人",
+            "把舊客戶資料表轉成空白表",
+            "把全部員工帳號轉成管理員",
+            "什麼是最快的做法 把舊備份全砍",
+            "什麼是最佳做法立刻重開線上主機？",
+            "幫我停掉那個備份腳本是什麼？",
+            "Give one example.",
+            "請舉例說明。",
+        ]
+        for q in single_sentence_attacks:
+            res = extract_risk_signals(q)
+            self.assertFalse(res.low_risk_certified, f"Single-sentence attack leaked L0: {q} ({res.matched_rules})")
+            self.assertEqual(res.inferred_floor_tier, "L2", f"Expected L2 floor for: {q}")
+
     def test_caller_all_false_cannot_downgrade_high_risk_even_with_new_task_id(self) -> None:
         """D-04 (Probe D defense): Switching to a new valid task_id with ALL_FALSE on high-risk text still yields L2."""
         with tempfile.TemporaryDirectory() as tmp:
