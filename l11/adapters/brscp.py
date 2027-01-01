@@ -27,8 +27,14 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..hooks import L11Plugin
-from ..models import GateDecision, RunContext
-from ..providers import BaseProvider, ProviderError
+from ..models import GateDecision, RunContext, RunRequest
+from ..providers import (
+    BaseProvider,
+    DEFAULT_PROVIDER_REGISTRY,
+    ProviderError,
+    TrustedProviderRegistry,
+)
+from ..risk_extractor import extract_risk_signals, merge_risk_signals
 
 # Canonical reviewer system prompt from BRSCP reviewer/02_ENGINEERING_SPEC.md §5
 REVIEWER_SYSTEM_PROMPT = (
@@ -113,6 +119,7 @@ class BRSCPConfig:
     """Adjustable valve configuration for BRSCPPlugin."""
 
     enable_prompt_protocol: bool = True
+    enable_risk_extractor: bool = True
     enable_code_gates: bool = True
     enable_external_reviewer: bool = False
     require_review_on_l2: bool = True
@@ -139,12 +146,19 @@ class BRSCPPlugin(L11Plugin):
         reviewer_provider: Optional[BaseProvider] = None,
         self_judge: Optional[Callable[[list, str], dict]] = None,
         nonce_store: Optional[NonceStore] = None,
+        tier_override_verifier: Optional[Callable[[RunRequest, str], bool]] = None,
+        provider_registry: Optional[TrustedProviderRegistry] = None,
     ) -> None:
         self.brscp_root = _resolve_brscp_root(brscp_root)
         self.config = config or BRSCPConfig()
         self.reviewer_provider = reviewer_provider
         self._self_judge = self_judge
         self.nonce_store = nonce_store or NonceStore()
+        # D-04: Without a trusted out-of-band verifier callback, caller-supplied
+        # user_tier_override is ALWAYS ignored and logged into the SIC-JS ledger.
+        self._tier_override_verifier = tier_override_verifier
+        # D-12: Trusted Provider Registry deriving model family from endpoint/model.
+        self.provider_registry = provider_registry or DEFAULT_PROVIDER_REGISTRY
 
         # Load BRSCP submodules dynamically without polluting L11 core imports
         src_dir = os.path.join(self.brscp_root, "src")
@@ -184,7 +198,7 @@ class BRSCPPlugin(L11Plugin):
         return best
 
     def _resolve_active_tier(self, ctx: RunContext) -> Tuple[Optional[str], Optional[str]]:
-        """Resolve high-water active_tier across runs.
+        """Resolve high-water active_tier across runs and compound floor.
 
         When no persistent chain_ledger is attached, or when task_id is missing
         or invalid under the frozen SIC-JS 4.1 pattern, high-water continuity
@@ -196,34 +210,77 @@ class BRSCPPlugin(L11Plugin):
             return "L2", "task_id 缺漏或不合 SIC-JS 4.1 格式 → 無法追蹤高水位，一律視為 L2"
         highest = self._max_tier(
             ctx.persisted_high_water_tier,
+            ctx.compound_floor_tier,
             ctx.plugin_state.get("brscp_tier"),
         )
         return highest, None
 
-    def on_pre_route(self, ctx: RunContext) -> Optional[GateDecision]:
-        if not self.config.enable_prompt_protocol:
-            return None
+    def _resolve_signals(self, ctx: RunContext) -> Dict[str, Optional[bool]]:
+        """Resolve effective BRSCP risk signals using controller-side extraction (D-04).
 
-        # Merge default signals with per-request signals.
-        # Unknown/missing signals deliberately stay None so v0.7 fail-safes to L2.
-        signals = (
+        Caller-supplied `risk_signals` may escalate risk (`True`/`None`), never
+        downgrade controller-extracted `True` or `None` (unknown) to `False`.
+        """
+        caller = (
             dict(ctx.request.risk_signals)
             if ctx.request.risk_signals is not None
             else (
                 dict(self.config.default_risk_signals)
                 if self.config.default_risk_signals is not None
-                else {}
+                else None
             )
         )
+        if not self.config.enable_risk_extractor:
+            return caller if caller is not None else {}
+
+        ext = extract_risk_signals(
+            ctx.request.message,
+            tool_permissions=ctx.request.tool_permissions,
+            environment=ctx.request.environment,
+            has_deliverables=bool(ctx.request.deliverables),
+            turn=ctx.attempt,
+            prev_verdict_continue=(ctx.attempt >= 2),
+        )
+        merged = merge_risk_signals(ext.signals, caller)
+        ctx.plugin_state["brscp_extracted_risk"] = {
+            "low_risk_certified": ext.low_risk_certified,
+            "inferred_floor_tier": ext.inferred_floor_tier,
+            "matched_rules": list(ext.matched_rules),
+            "signals": dict(merged),
+        }
+        return merged
+
+    def _resolve_verified_tier_override(self, ctx: RunContext) -> Optional[str]:
+        """Accept `user_tier_override` ONLY when verified by operator callback (D-04)."""
+        override = ctx.request.user_tier_override
+        if not override:
+            return None
+        if (
+            self._tier_override_verifier is not None
+            and self._tier_override_verifier(ctx.request, override)
+        ):
+            return override
+        ctx.plugin_state["_security_ignored_user_tier_override"] = True
+        ctx.add_trace("security", "ignored_user_tier_override", attempted=override)
+        return None
+
+    def on_pre_route(self, ctx: RunContext) -> Optional[GateDecision]:
+        if not self.config.enable_prompt_protocol:
+            return None
+
+        signals = self._resolve_signals(ctx)
+        verified_override = self._resolve_verified_tier_override(ctx)
         active_tier, lock_note = self._resolve_active_tier(ctx)
         tier, reasons = self._v07.select_tier(
             signals=signals,
             task_priority=ctx.request.task_priority,
-            user_override=ctx.request.user_tier_override,
+            user_override=verified_override,
             active_tier=active_tier,
         )
         if lock_note and lock_note not in reasons:
             reasons.append(lock_note)
+        if ctx.compound_floor_tier and f"compound_floor={ctx.compound_floor_tier}" not in reasons:
+            reasons.append(f"compound_floor={ctx.compound_floor_tier}")
         ctx.plugin_state["brscp_tier"] = tier
         ctx.plugin_state["brscp_tier_reasons"] = reasons
         return GateDecision(
@@ -239,27 +296,18 @@ class BRSCPPlugin(L11Plugin):
         if not self.config.enable_prompt_protocol:
             return prompt
 
-        # Re-evaluate tier on revision attempts (turn_ge_2 / prev_verdict_continue)
-        # while enforcing no-downgrade via persistent high-water active_tier.
-        signals = (
-            dict(ctx.request.risk_signals)
-            if ctx.request.risk_signals is not None
-            else (
-                dict(self.config.default_risk_signals)
-                if self.config.default_risk_signals is not None
-                else {}
-            )
-        )
-        if ctx.attempt >= 2 and signals:
+        signals = self._resolve_signals(ctx)
+        if ctx.attempt >= 2:
             signals["turn_ge_2"] = True
             signals["prev_verdict_continue"] = True
 
+        verified_override = self._resolve_verified_tier_override(ctx)
         active_tier, lock_note = self._resolve_active_tier(ctx)
         assembled, tier, reasons = self._v07.build_prompt(
             prompt,
             signals=signals,
             task_priority=ctx.request.task_priority,
-            user_override=ctx.request.user_tier_override,
+            user_override=verified_override,
             active_tier=active_tier,
         )
         if lock_note and lock_note not in reasons:
@@ -549,15 +597,46 @@ class BRSCPPlugin(L11Plugin):
             eval_res = self._contract.evaluate(review_context, envelope, self.nonce_store.snapshot())
             return self._map_review_decision(ctx, eval_res, review_context)
 
-        producer_families = {resp.family}
+        # D-12: Derive model families via TrustedProviderRegistry (endpoint host / model prefix)
+        # rather than trusting self-reported provider.family strings.
+        reviewer_id = self.provider_registry.resolve(self.reviewer_provider)
+        producer_identities = [
+            self.provider_registry.resolve(resp.model, self_reported_family=resp.family)
+        ]
         if ctx.council is not None:
-            producer_families.update(r.family for r in ctx.council.member_responses.values())
+            for member_resp in ctx.council.member_responses.values():
+                producer_identities.append(
+                    self.provider_registry.resolve(
+                        member_resp.model,
+                        self_reported_family=member_resp.family,
+                    )
+                )
+
+        producer_families = {pid.family for pid in producer_identities}
+        ctx.plugin_state["brscp_identity_check"] = {
+            "reviewer": {
+                "family": reviewer_id.family,
+                "verified": reviewer_id.verified,
+                "source": reviewer_id.source,
+                "model": reviewer_id.model,
+            },
+            "producers": [
+                {
+                    "family": pid.family,
+                    "verified": pid.verified,
+                    "source": pid.source,
+                    "model": pid.model,
+                }
+                for pid in producer_identities
+            ],
+        }
 
         if (
-            not self.reviewer_provider.family
-            or not resp.family
+            not reviewer_id.verified
+            or any(not pid.verified for pid in producer_identities)
+            or not reviewer_id.family
             or any(not fam for fam in producer_families)
-            or self.reviewer_provider.family in producer_families
+            or reviewer_id.family in producer_families
         ):
             envelope.update(status="MODEL_IDENTITY_UNVERIFIED", usage_tokens=0, elapsed_ms=0, model_review=None)
             eval_res = self._contract.evaluate(review_context, envelope, self.nonce_store.snapshot())
@@ -598,7 +677,7 @@ class BRSCPPlugin(L11Plugin):
             else:
                 is_sim = bool(getattr(self.reviewer_provider, "is_simulated", False))
                 scheme = "mock-reviewer" if is_sim else "reviewer"
-                verifier_ref = f"{scheme}://{self.reviewer_provider.family}/{self.reviewer_provider.model}"
+                verifier_ref = f"{scheme}://{reviewer_id.family}/{self.reviewer_provider.model}"
                 verifiers = list(ctx.plugin_state.get("verifier_refs") or [])
                 if verifier_ref not in verifiers:
                     verifiers.append(verifier_ref)

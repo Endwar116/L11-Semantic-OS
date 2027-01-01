@@ -11,8 +11,9 @@ import json
 import re
 from typing import List, Optional
 
+from .models import CompoundIntentPlan, IntentTree, SubtaskSpec
 from .providers import BaseProvider, ProviderError
-from .models import IntentTree
+from .risk_extractor import detect_subtrack_coupling, extract_risk_signals
 
 INTENT_SYSTEM_PROMPT = (
     "You are the L11 Pre-Intent Processor (Layer -1).\n"
@@ -36,11 +37,29 @@ _HIGH_COMPLEXITY_MARKERS = (
     # Traditional / Simplified Chinese strategic cues
     "策略", "架構", "治理", "整合", "協議", "合規", "評估", "設計",
     "比較", "遷移", "紅隊", "審計", "系統", "多模型", "路線圖", "風險",
+    "不可逆", "切流", "自動扣款", "計費資料庫",
 )
 
 _CONSTRAINT_PATTERNS = (
     re.compile(r"(?:must not|cannot|never|without|do not|only|under|at most|at least)[^.,;\n]{0,80}", re.I),
     re.compile(r"(?:不依賴|不要|不可|禁止|必須|只能|獨立|拆合|凍結)[^，。；\n]{0,40}"),
+)
+
+# Explicit independent subtrack headers (e.g. `[子任務 A｜低重力]`, `[Subtask 1]`, `Subtask B:`, `## 子任務 A`)
+_EXPLICIT_SUBTRACK_HEADER_RE = re.compile(
+    r"(?m)^[ \t]*(?:"
+    r"\[(?:子任務|子軌|任務|Subtask|Task|Track|Part)\s*[A-Za-z0-9][^\]]*\]"
+    r"|【(?:子任務|子軌|任務)\s*[A-Za-z0-9][^】]*】"
+    r"|#{1,4}\s+(?:子任務|子軌|Subtask|Task|Track|Part)\s*[A-Za-z0-9][^\n]*"
+    r"|(?:Subtask|Task|Track|Part|子任務|子軌)\s*[A-Za-z0-9][^\n:：]{0,40}[:：]"
+    r")[ \t]*$",
+    re.I,
+)
+
+# Unlabeled sequential step markers (e.g. `Step 1: ...`, `步驟一：...`) — always marked coupled!
+_SEQUENTIAL_STEP_RE = re.compile(
+    r"(?m)^[ \t]*(?:Step\s*\d+\s*[:.)]|步驟\s*[0-9一二三四五六七八九十]+\s*[:：.、])",
+    re.I,
 )
 
 
@@ -104,8 +123,118 @@ def heuristic_parse_intent(message: str, density_threshold: float = 0.8) -> Inte
     )
 
 
+def decompose_intents(
+    message: str,
+    *,
+    density_threshold: float = 0.8,
+    parser: Optional["IntentParser"] = None,
+    environment: Optional[str] = None,
+    tool_permissions: Optional[List[str]] = None,
+) -> CompoundIntentPlan:
+    """Decompose a single raw prompt into one or more SubtaskSpecs (Phase 4 D-03 & D-04).
+
+    - Preserves any text before the first subtrack marker verbatim as `shared_preamble`.
+    - Runs deterministic whole-pack risk extraction first to compute `whole_pack_floor_tier`.
+    - Runs coupling detection across subtracks so any subtrack sharing state, named
+      resources, or sequential dependencies inherits `whole_pack_floor_tier` (anti-smurfing).
+    """
+    raw = message or ""
+    parse_fn = parser.parse if parser is not None else (lambda txt: heuristic_parse_intent(txt, density_threshold))
+
+    whole_pack_ext = extract_risk_signals(
+        raw,
+        tool_permissions=tool_permissions,
+        environment=environment,
+    )
+
+    explicit_matches = list(_EXPLICIT_SUBTRACK_HEADER_RE.finditer(raw))
+    seq_matches = list(_SEQUENTIAL_STEP_RE.finditer(raw)) if len(explicit_matches) < 2 else []
+
+    if len(explicit_matches) >= 2:
+        matches = explicit_matches
+        explicit_headers = True
+    elif len(seq_matches) >= 2:
+        matches = seq_matches
+        explicit_headers = False
+    else:
+        single_intent = parse_fn(raw)
+        single_spec = SubtaskSpec(
+            subtask_id="subtrack-1",
+            label="primary",
+            text=raw.strip(),
+            shared_preamble="",
+            intent=single_intent,
+            coupled_to_siblings=False,
+            coupling_reasons=[],
+            inherited_floor_tier=whole_pack_ext.inferred_floor_tier,
+            extracted_signals=dict(whole_pack_ext.signals),
+        )
+        return CompoundIntentPlan(
+            raw_message=raw,
+            shared_preamble="",
+            subtasks=[single_spec],
+            is_compound=False,
+            explicit_track_headers=False,
+            whole_pack_floor_tier=whole_pack_ext.inferred_floor_tier,
+            whole_pack_signals=dict(whole_pack_ext.signals),
+        )
+
+    shared_preamble = raw[: matches[0].start()].strip()
+    raw_chunks: List[tuple[str, str]] = []
+    for idx, m in enumerate(matches):
+        start = m.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+        chunk_text = raw[start:end].strip()
+        label = m.group(0).strip().strip("[]【】#:： ")
+        raw_chunks.append((label or f"subtrack-{idx + 1}", chunk_text))
+
+    sub_texts = [c for _, c in raw_chunks]
+    sub_exts = [
+        extract_risk_signals(
+            txt,
+            tool_permissions=tool_permissions,
+            environment=environment,
+        )
+        for txt in sub_texts
+    ]
+    couplings = detect_subtrack_coupling(
+        sub_texts,
+        sub_exts,
+        explicit_independent_labels=explicit_headers,
+    )
+
+    subtasks: List[SubtaskSpec] = []
+    for idx, ((label, chunk_text), ext, (coupled, reasons)) in enumerate(
+        zip(raw_chunks, sub_exts, couplings), start=1
+    ):
+        inherited = whole_pack_ext.inferred_floor_tier if (coupled or not ext.low_risk_certified) else None
+        subtasks.append(
+            SubtaskSpec(
+                subtask_id=f"subtrack-{idx}",
+                label=label,
+                text=chunk_text,
+                shared_preamble=shared_preamble,
+                intent=parse_fn(chunk_text),
+                coupled_to_siblings=coupled,
+                coupling_reasons=list(reasons),
+                inherited_floor_tier=inherited,
+                extracted_signals=dict(ext.signals),
+            )
+        )
+
+    return CompoundIntentPlan(
+        raw_message=raw,
+        shared_preamble=shared_preamble,
+        subtasks=subtasks,
+        is_compound=True,
+        explicit_track_headers=explicit_headers,
+        whole_pack_floor_tier=whole_pack_ext.inferred_floor_tier,
+        whole_pack_signals=dict(whole_pack_ext.signals),
+    )
+
+
 class IntentParser:
-    """Parses raw user messages into L11 IntentTree objects."""
+    """Parses raw user messages into L11 IntentTree or CompoundIntentPlan objects."""
 
     def __init__(
         self,
@@ -157,3 +286,19 @@ class IntentParser:
             if not self.fallback_to_heuristic:
                 raise
             return heuristic_parse_intent(message, self.density_threshold)
+
+    def decompose(
+        self,
+        message: str,
+        *,
+        environment: Optional[str] = None,
+        tool_permissions: Optional[List[str]] = None,
+    ) -> CompoundIntentPlan:
+        """Decompose a possibly multi-gravity prompt into a CompoundIntentPlan (D-03)."""
+        return decompose_intents(
+            message,
+            density_threshold=self.density_threshold,
+            parser=self,
+            environment=environment,
+            tool_permissions=tool_permissions,
+        )

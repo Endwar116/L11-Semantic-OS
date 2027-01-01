@@ -12,15 +12,174 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from .models import ModelResponse
 
 
 class ProviderError(RuntimeError):
     """Raised when an LLM provider call fails."""
+
+
+@dataclass(frozen=True)
+class ProviderIdentity:
+    """Verified or unverified model-family identity derived by TrustedProviderRegistry (D-12)."""
+
+    family: str
+    verified: bool
+    source: str  # "registry:endpoint+model" | "registry:endpoint" | "registry:model" | "unverified:..."
+    model: str = ""
+    endpoint_host: Optional[str] = None
+
+
+class TrustedProviderRegistry:
+    """Derives provider model `family` from trusted endpoint hosts and model prefixes (D-12).
+
+    Self-reported `provider.family` strings are NEVER trusted over the registry:
+      - If endpoint host and/or model name matches the registry (without
+        contradicting each other), `verified=True` and the registry-derived
+        family is returned (even if `provider.family` claimed another family!).
+      - If endpoint host and model prefix contradict each other (e.g.
+        `api.openai.com` serving `claude-3.5`), returns `verified=False`.
+      - If neither endpoint host nor model name is in the registry, falls back
+        to the self-reported `family` with `verified=False` (`unverified`).
+    """
+
+    DEFAULT_ENDPOINT_FAMILIES: Dict[str, str] = {
+        "api.openai.com": "openai",
+        "api.anthropic.com": "anthropic",
+        "generativelanguage.googleapis.com": "google",
+        "aiplatform.googleapis.com": "google",
+        "api.deepseek.com": "deepseek",
+        "api.mistral.ai": "mistral",
+        "api.x.ai": "xai",
+        "api.cohere.com": "cohere",
+        "api.cohere.ai": "cohere",
+    }
+
+    DEFAULT_MODEL_PREFIX_FAMILIES: Tuple[Tuple[str, str], ...] = (
+        ("gpt-", "openai"),
+        ("chatgpt-", "openai"),
+        ("o1", "openai"),
+        ("o3", "openai"),
+        ("o4", "openai"),
+        ("text-embedding-", "openai"),
+        ("claude-", "anthropic"),
+        ("gemini-", "google"),
+        ("gemma-", "google"),
+        ("deepseek-", "deepseek"),
+        ("mistral-", "mistral"),
+        ("mixtral-", "mistral"),
+        ("codestral-", "mistral"),
+        ("llama-", "meta"),
+        ("meta-llama", "meta"),
+        ("qwen", "alibaba"),
+        ("grok-", "xai"),
+        ("command-", "cohere"),
+    )
+
+    def __init__(
+        self,
+        *,
+        endpoint_families: Optional[Dict[str, str]] = None,
+        model_prefix_families: Optional[Tuple[Tuple[str, str], ...]] = None,
+    ) -> None:
+        self._endpoint_families: Dict[str, str] = {
+            k.lower(): v.lower()
+            for k, v in (endpoint_families or self.DEFAULT_ENDPOINT_FAMILIES).items()
+        }
+        self._model_prefix_families: Tuple[Tuple[str, str], ...] = tuple(
+            (p.lower(), fam.lower())
+            for p, fam in (model_prefix_families or self.DEFAULT_MODEL_PREFIX_FAMILIES)
+        )
+
+    @staticmethod
+    def _extract_host(base_url: Optional[str]) -> Optional[str]:
+        if not base_url:
+            return None
+        parsed = urllib.parse.urlparse(str(base_url).strip())
+        host = (parsed.hostname or "").lower()
+        return host or None
+
+    def _lookup_model_family(self, model: str) -> Optional[str]:
+        m = (model or "").strip().lower()
+        # Strip optional provider prefix like "openai/gpt-4o" -> check tail too
+        candidates = [m]
+        if "/" in m:
+            candidates.append(m.split("/", 1)[1])
+        for cand in candidates:
+            for prefix, fam in self._model_prefix_families:
+                if cand.startswith(prefix):
+                    return fam
+        return None
+
+    def resolve(
+        self,
+        provider_or_model: Any,
+        *,
+        base_url: Optional[str] = None,
+        self_reported_family: Optional[str] = None,
+    ) -> ProviderIdentity:
+        """Resolve canonical family and verification status for a provider or model."""
+        if isinstance(provider_or_model, str):
+            model = provider_or_model
+            url = base_url
+            reported = (self_reported_family or "").strip().lower()
+        else:
+            model = str(getattr(provider_or_model, "model", "") or "")
+            url = base_url or getattr(provider_or_model, "base_url", None)
+            reported = str(self_reported_family or getattr(provider_or_model, "family", "") or "").strip().lower()
+
+        host = self._extract_host(url)
+        ep_fam = self._endpoint_families.get(host) if host else None
+        model_fam = self._lookup_model_family(model)
+
+        if ep_fam and model_fam:
+            if ep_fam != model_fam:
+                return ProviderIdentity(
+                    family=ep_fam,
+                    verified=False,
+                    source="unverified:endpoint_model_conflict",
+                    model=model,
+                    endpoint_host=host,
+                )
+            return ProviderIdentity(
+                family=ep_fam,
+                verified=True,
+                source="registry:endpoint+model",
+                model=model,
+                endpoint_host=host,
+            )
+        if ep_fam:
+            return ProviderIdentity(
+                family=ep_fam,
+                verified=True,
+                source="registry:endpoint",
+                model=model,
+                endpoint_host=host,
+            )
+        if model_fam:
+            return ProviderIdentity(
+                family=model_fam,
+                verified=True,
+                source="registry:model",
+                model=model,
+                endpoint_host=host,
+            )
+        return ProviderIdentity(
+            family=reported or "unknown",
+            verified=False,
+            source="unverified:self_reported",
+            model=model,
+            endpoint_host=host,
+        )
+
+
+DEFAULT_PROVIDER_REGISTRY = TrustedProviderRegistry()
 
 
 class BaseProvider(ABC):

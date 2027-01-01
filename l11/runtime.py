@@ -16,6 +16,7 @@ from .encoding_gate import check_encoding
 from .hooks import L11Plugin
 from .intent import IntentParser
 from .models import (
+    CompoundRunResult,
     GateDecision,
     RouteMode,
     RunContext,
@@ -27,6 +28,15 @@ from .models import (
 from .providers import BaseProvider, MockProvider
 from .sic_kernel import SICConfig, SICKernel
 from .sicjs_chain import SICJSChainLedger
+
+_STATUS_SEVERITY = {
+    RunStatus.DELIVERED: 0,
+    RunStatus.REVISION_EXHAUSTED: 1,
+    RunStatus.HELD: 2,
+    RunStatus.ESCALATED: 3,
+    RunStatus.REJECTED: 4,
+    RunStatus.LOCKDOWN: 5,
+}
 
 
 @dataclass
@@ -56,7 +66,7 @@ class L11Runtime:
         config: Optional[L11Config] = None,
     ) -> None:
         self.config = config or L11Config()
-        self.fast_provider = fast_provider or MockProvider(model="l11-fast-mock", family="mock-fast")
+        self.fast_provider = fast_provider or MockProvider(model="gpt-4o-mini-mock", family="openai")
         self.council = council
         self.intent_parser = intent_parser or IntentParser(
             density_threshold=self.config.density_threshold,
@@ -148,9 +158,210 @@ class L11Runtime:
             **kwargs,
         )
 
+    def _allocate_parent_task_id(self, requested: Optional[str]) -> str:
+        assert self.chain_ledger is not None
+        if requested and self.chain_ledger.is_valid_task_id(requested):
+            return requested
+        used = set()
+        max_serial = 0
+        for row in self.chain_ledger.read_entries():
+            pkt = row.get("packet")
+            if isinstance(pkt, dict) and isinstance(pkt.get("task"), dict):
+                tid = pkt["task"].get("id")
+                if isinstance(tid, str):
+                    used.add(tid)
+                    if tid.startswith("LOS-CP-"):
+                        tail = tid[len("LOS-CP-"):]
+                        if tail.isdigit():
+                            max_serial = max(max_serial, int(tail))
+        serial = max_serial + 1
+        while serial <= 999:
+            cand = f"LOS-CP-{serial}"
+            if cand not in used:
+                return cand
+            serial += 1
+        raise ValueError("Exhausted LOS-CP-1..999 parent task serial range")
+
     # ── Pipeline Execution ───────────────────────────────────────────────────
 
+    def run_compound(
+        self,
+        request: Union[str, RunRequest],
+        *,
+        parent_task_id: Optional[str] = None,
+    ) -> CompoundRunResult:
+        """Decompose and execute a single (possibly dual-gravity) prompt end-to-end (D-03 & D-04).
+
+        - Preserves `shared_preamble` verbatim across all subtracks.
+        - Evaluates whole-pack risk first as a floor; subtracks with shared
+          state, named resources, or sequential dependencies inherit that floor
+          (anti-smurfing), while strictly certified, uncoupled low-risk
+          subtracks may take the fast path.
+        - When `chain_ledger` is attached, records a parent orchestration packet
+          and pre-allocates distinct monotonic child `task.id`s linked via
+          `relation.links` (`sic:subtask_of`).
+        - Fail-closed aggregate status: if ANY subtrack is blocked/held/rejected/
+          escalated/lockdown/revision_exhausted, overall `status` is NEVER
+          `DELIVERED` and `all_delivered` is `False`.
+        """
+        t0 = time.perf_counter()
+        req = RunRequest(message=request) if isinstance(request, str) else request
+        if not req.request_id:
+            req.request_id = f"l11-cp-{uuid.uuid4().hex[:10]}"
+
+        # Whole-pack encoding gate check before decomposition
+        enc_whole = check_encoding(req.message)
+        if enc_whole.unmeasurable:
+            single_res = self._run_internal(req)
+            empty_plan = self.intent_parser.decompose("")
+            return CompoundRunResult(
+                parent_task_id=req.task_id,
+                status=single_res.status,
+                all_delivered=False,
+                plan=empty_plan,
+                subtrack_results=[single_res],
+                blocked_subtracks=["whole_pack"],
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        plan = self.intent_parser.decompose(
+            req.message,
+            environment=req.environment,
+            tool_permissions=list(req.tool_permissions),
+        )
+
+        # Record parent orchestration root in ledger & pre-allocate distinct child task IDs
+        resolved_parent_tid: Optional[str] = None
+        parent_receipt: Optional[Dict[str, Any]] = None
+        if self.chain_ledger is not None:
+            resolved_parent_tid = self._allocate_parent_task_id(parent_task_id or req.task_id)
+            parent_req = RunRequest(
+                message=req.message,
+                request_id=f"{req.request_id}-root",
+                user=req.user,
+                interface_type=req.interface_type,
+                task_id=resolved_parent_tid,
+                task_priority=req.task_priority,
+                task_deliverable=(
+                    req.task_deliverable
+                    or f"Compound orchestration root for {resolved_parent_tid} ({len(plan.subtasks)} subtracks)"
+                ),
+            )
+            parent_ctx = RunContext(
+                request=parent_req,
+                route=RouteMode.FAST,
+                ledger_attached=True,
+                task_id_valid=True,
+            )
+            parent_receipt = self.chain_ledger.record_run(
+                parent_ctx,
+                RunStatus.DELIVERED,
+                (
+                    f"Decomposed compound prompt into {len(plan.subtasks)} subtracks "
+                    f"(whole_pack_floor={plan.whole_pack_floor_tier}, "
+                    f"shared_preamble_bytes={len(plan.shared_preamble.encode('utf-8'))})"
+                ),
+                attached_plugins=self.list_plugins(),
+            )
+
+        subtrack_overrides = (
+            req.metadata.get("subtrack_overrides")
+            if isinstance(req.metadata.get("subtrack_overrides"), dict)
+            else {}
+        )
+
+        # Pre-create ALL subtrack requests before execution (D-05 丙1 persistent reservation)
+        prepared_requests: List[tuple[Any, RunRequest]] = []
+        for spec in plan.subtasks:
+            override = subtrack_overrides.get(spec.subtask_id) or {}
+            sub_meta = dict(req.metadata)
+            sub_meta.pop("subtrack_overrides", None)
+            sub_meta["shared_preamble"] = spec.shared_preamble
+            sub_meta["subtrack_id"] = spec.subtask_id
+            sub_meta["subtrack_label"] = spec.label
+            sub_meta["coupled_to_siblings"] = spec.coupled_to_siblings
+            if spec.coupling_reasons:
+                sub_meta["coupling_reasons"] = list(spec.coupling_reasons)
+
+            sub_deliverables = list(override.get("deliverables", []))
+            sub_requirements = list(override.get("requirements", []))
+            sub_evidence = list(override.get("evidence", []))
+            if not sub_deliverables and spec.inherited_floor_tier == "L2" and req.deliverables:
+                sub_deliverables = list(req.deliverables)
+            if not sub_requirements and spec.inherited_floor_tier == "L2" and req.requirements:
+                sub_requirements = list(req.requirements)
+            if not sub_evidence and spec.inherited_floor_tier == "L2" and req.evidence:
+                sub_evidence = list(req.evidence)
+
+            common_kwargs: Dict[str, Any] = {
+                "request_id": f"{req.request_id}-{spec.subtask_id}",
+                "user": req.user,
+                "interface_type": req.interface_type,
+                "task_priority": override.get("task_priority", req.task_priority),
+                "risk_signals": override.get("risk_signals", req.risk_signals),
+                "user_tier_override": override.get("user_tier_override", req.user_tier_override),
+                "deliverables": sub_deliverables,
+                "requirements": sub_requirements,
+                "evidence": sub_evidence,
+                "evidence_bundle": override.get("evidence_bundle", req.evidence_bundle if spec.inherited_floor_tier == "L2" else None),
+                "approval_refs": list(override.get("approval_refs", req.approval_refs)),
+                "environment": override.get("environment", req.environment),
+                "tool_permissions": list(override.get("tool_permissions", req.tool_permissions)),
+                "metadata": sub_meta,
+            }
+            if resolved_parent_tid is not None:
+                sub_req = self.create_subtrack_request(
+                    resolved_parent_tid,
+                    spec.text,
+                    task_deliverable=override.get(
+                        "task_deliverable",
+                        f"Subtrack {spec.subtask_id} ({spec.label})",
+                    ),
+                    **common_kwargs,
+                )
+            else:
+                sub_req = RunRequest(
+                    message=spec.text,
+                    task_deliverable=override.get(
+                        "task_deliverable",
+                        f"Subtrack {spec.subtask_id} ({spec.label})",
+                    ),
+                    **common_kwargs,
+                )
+            prepared_requests.append((spec, sub_req))
+
+        subtrack_results: List[RunResult] = []
+        blocked_subtracks: List[str] = []
+        worst_status = RunStatus.DELIVERED
+
+        for spec, sub_req in prepared_requests:
+            res = self._run_internal(sub_req, compound_floor_tier=spec.inherited_floor_tier)
+            subtrack_results.append(res)
+            if res.status != RunStatus.DELIVERED:
+                blocked_subtracks.append(spec.subtask_id)
+                if _STATUS_SEVERITY[res.status] > _STATUS_SEVERITY[worst_status]:
+                    worst_status = res.status
+
+        return CompoundRunResult(
+            parent_task_id=resolved_parent_tid,
+            status=worst_status,
+            all_delivered=(len(blocked_subtracks) == 0),
+            plan=plan,
+            subtrack_results=subtrack_results,
+            blocked_subtracks=blocked_subtracks,
+            parent_chain_receipt=parent_receipt,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
     def run(self, request: Union[str, RunRequest]) -> RunResult:
+        return self._run_internal(request, compound_floor_tier=None)
+
+    def _run_internal(
+        self,
+        request: Union[str, RunRequest],
+        *,
+        compound_floor_tier: Optional[str] = None,
+    ) -> RunResult:
         t0 = time.perf_counter()
         req = RunRequest(message=request) if isinstance(request, str) else request
         if not req.request_id:
@@ -169,6 +380,7 @@ class L11Runtime:
                 if task_id_valid and self.chain_ledger is not None
                 else None
             ),
+            compound_floor_tier=compound_floor_tier,
         )
 
         # Stage 1: Pre-Entropy Encoding Gate + SIC Kernel Circuit Breaker

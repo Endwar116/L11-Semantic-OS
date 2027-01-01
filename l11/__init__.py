@@ -12,9 +12,11 @@ from .encoding_gate import (
     is_encoding_unmeasurable,
 )
 from .hooks import L11Plugin
-from .intent import IntentParser, heuristic_parse_intent
+from .intent import IntentParser, decompose_intents, heuristic_parse_intent
 from .models import (
     CircuitBreakerResult,
+    CompoundIntentPlan,
+    CompoundRunResult,
     CouncilResult,
     EncodingCheckResult,
     EntropyProvider,
@@ -28,17 +30,28 @@ from .models import (
     RunResult,
     RunStatus,
     SafetyLevel,
+    SubtaskSpec,
     ZlibEntropyEstimate,
 )
 from .providers import (
     AnthropicProvider,
     BaseProvider,
     CallableProvider,
+    DEFAULT_PROVIDER_REGISTRY,
     GeminiProvider,
     MockProvider,
     OpenAICompatibleProvider,
     OpenAIProvider,
     ProviderError,
+    ProviderIdentity,
+    TrustedProviderRegistry,
+)
+from .risk_extractor import (
+    CANONICAL_RISK_KEYS,
+    RiskExtractionResult,
+    detect_subtrack_coupling,
+    extract_risk_signals,
+    merge_risk_signals,
 )
 from .runtime import L11Config, L11Runtime
 from .sic_kernel import S_STAR, SICConfig, SICKernel
@@ -48,16 +61,19 @@ __version__ = "2.0.0"
 
 __all__ = [
     "__version__",
+    "CANONICAL_RISK_KEYS",
+    "DEFAULT_PROVIDER_REGISTRY",
     "S_STAR",
     "AnthropicProvider",
     "BaseProvider",
     "CallableProvider",
     "CircuitBreakerResult",
+    "CompoundIntentPlan",
+    "CompoundRunResult",
     "CouncilMember",
     "CouncilResult",
     "DEFAULT_ROLE_PROMPTS",
     "EncodingCheckResult",
-    "EncodingGateMetrics",
     "EncodingUnmeasurableReason",
     "EntropyProvider",
     "EntropyResult",
@@ -74,6 +90,8 @@ __all__ = [
     "OpenAICompatibleProvider",
     "OpenAIProvider",
     "ProviderError",
+    "ProviderIdentity",
+    "RiskExtractionResult",
     "RouteMode",
     "RunContext",
     "RunRequest",
@@ -83,8 +101,14 @@ __all__ = [
     "SICJSChainLedger",
     "SICKernel",
     "SafetyLevel",
+    "SubtaskSpec",
+    "TrustedProviderRegistry",
     "ZlibEntropyEstimate",
     "check_encoding",
+    "decompose_intents",
+    "detect_subtrack_coupling",
+    "extract_risk_signals",
     "heuristic_parse_intent",
     "is_encoding_unmeasurable",
+    "merge_risk_signals",
 ]

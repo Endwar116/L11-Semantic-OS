@@ -187,6 +187,8 @@ class RunRequest:
     evidence: List[Dict[str, str]] = field(default_factory=list)
     evidence_bundle: Optional[Dict[str, Any]] = None
     approval_refs: List[str] = field(default_factory=list)
+    environment: Optional[str] = None
+    tool_permissions: List[str] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -210,6 +212,7 @@ class RunContext:
     ledger_attached: bool = False
     task_id_valid: bool = False
     persisted_high_water_tier: Optional[str] = None
+    compound_floor_tier: Optional[str] = None
 
     def add_trace(self, stage: str, status: str, **data: Any) -> None:
         entry = {"stage": stage, "attempt": self.attempt, "status": status}
@@ -266,4 +269,69 @@ class RunResult:
             "chain_receipt": self.chain_receipt,
             "latency_ms": round(self.latency_ms, 2),
             "trace": self.trace,
+        }
+
+
+@dataclass
+class SubtaskSpec:
+    """Single decomposed subtrack inside a CompoundIntentPlan (Phase 4 D-03)."""
+
+    subtask_id: str
+    label: str
+    text: str
+    shared_preamble: str
+    intent: IntentTree
+    coupled_to_siblings: bool = False
+    coupling_reasons: List[str] = field(default_factory=list)
+    inherited_floor_tier: Optional[str] = None
+    extracted_signals: Dict[str, Optional[bool]] = field(default_factory=dict)
+
+
+@dataclass
+class CompoundIntentPlan:
+    """Decomposed multi-subtrack plan preserving `shared_preamble` verbatim (D-03)."""
+
+    raw_message: str
+    shared_preamble: str
+    subtasks: List[SubtaskSpec]
+    is_compound: bool
+    explicit_track_headers: bool = False
+    whole_pack_floor_tier: str = "L2"
+    whole_pack_signals: Dict[str, Optional[bool]] = field(default_factory=dict)
+
+
+@dataclass
+class CompoundRunResult:
+    """Fail-closed aggregated output of `L11Runtime.run_compound()` (D-03 & D-04)."""
+
+    parent_task_id: Optional[str]
+    status: RunStatus
+    all_delivered: bool
+    plan: CompoundIntentPlan
+    subtrack_results: List[RunResult] = field(default_factory=list)
+    blocked_subtracks: List[str] = field(default_factory=list)
+    parent_chain_receipt: Optional[Dict[str, Any]] = None
+    latency_ms: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "parent_task_id": self.parent_task_id,
+            "status": self.status.value,
+            "all_delivered": self.all_delivered,
+            "blocked_subtracks": list(self.blocked_subtracks),
+            "shared_preamble": self.plan.shared_preamble,
+            "whole_pack_floor_tier": self.plan.whole_pack_floor_tier,
+            "subtracks": [
+                {
+                    "subtask_id": spec.subtask_id,
+                    "label": spec.label,
+                    "coupled_to_siblings": spec.coupled_to_siblings,
+                    "coupling_reasons": list(spec.coupling_reasons),
+                    "inherited_floor_tier": spec.inherited_floor_tier,
+                    "result": res.to_dict(),
+                }
+                for spec, res in zip(self.plan.subtasks, self.subtrack_results)
+            ],
+            "parent_chain_receipt": self.parent_chain_receipt,
+            "latency_ms": round(self.latency_ms, 2),
         }

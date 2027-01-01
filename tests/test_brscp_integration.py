@@ -363,7 +363,7 @@ class TestBRSCPAttachDetach(unittest.TestCase):
         from l11.providers import BaseProvider
 
         class _TinyAnswerProvider(BaseProvider):
-            model = "tiny-openai"
+            model = "gpt-4o-tiny-mock"
             family = "openai"
             is_simulated = True
 
@@ -478,6 +478,7 @@ class TestBRSCPAttachDetach(unittest.TestCase):
             plugin = BRSCPPlugin(
                 config=BRSCPConfig(
                     enable_prompt_protocol=True,
+                    enable_risk_extractor=False,
                     enable_code_gates=True,
                     enable_external_reviewer=False,
                     require_review_on_l2=False,
@@ -597,7 +598,7 @@ class TestBRSCPAttachDetach(unittest.TestCase):
             )
             r2 = rt2.run(
                 RunRequest(
-                    message="Follow-up claiming no risk",
+                    message="What is 2 + 2?",
                     task_id="LOS-HW-1",
                     risk_signals=ALL_FALSE_SIGNALS,
                 )
@@ -648,7 +649,7 @@ class TestBRSCPAttachDetach(unittest.TestCase):
         from l11.providers import BaseProvider
 
         class _TinyAnswerProvider(BaseProvider):
-            model = "tiny-openai"
+            model = "gpt-4o-tiny-mock"
             family = "openai"
             is_simulated = True
 
