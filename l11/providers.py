@@ -37,16 +37,22 @@ class ProviderIdentity:
 
 
 class TrustedProviderRegistry:
-    """Derives provider model `family` from trusted endpoint hosts and model prefixes (D-12).
+    """Derives provider model `family` from trusted endpoint hosts (D-12).
 
-    Self-reported `provider.family` strings are NEVER trusted over the registry:
-      - If endpoint host and/or model name matches the registry (without
-        contradicting each other), `verified=True` and the registry-derived
-        family is returned (even if `provider.family` claimed another family!).
-      - If endpoint host and model prefix contradict each other (e.g.
-        `api.openai.com` serving `claude-3.5`), returns `verified=False`.
-      - If neither endpoint host nor model name is in the registry, falls back
-        to the self-reported `family` with `verified=False` (`unverified`).
+    Strict verification policy:
+      - `verified=True` is returned ONLY when:
+          1. The exact endpoint host (`base_url`) is present in the trusted
+             `endpoint_families` table AND does not contradict a known model
+             prefix, OR
+          2. The exact provider instance was explicitly registered via
+             `register_provider(provider, family)` (intended for offline tests
+             or operator-verified internal providers; `DEFAULT_PROVIDER_REGISTRY`
+             contains NO pre-registered mocks).
+      - Model-name-only matches (missing `base_url`) or untrusted / self-hosted
+        proxy endpoints ALWAYS return `verified=False` (`unverified:*`).
+      - Endpoint/model contradictions (e.g. `api.openai.com` with `claude-x`)
+        ALWAYS return `verified=False`.
+      - Self-reported `provider.family` strings are NEVER trusted as verified.
     """
 
     DEFAULT_ENDPOINT_FAMILIES: Dict[str, str] = {
@@ -96,6 +102,18 @@ class TrustedProviderRegistry:
             (p.lower(), fam.lower())
             for p, fam in (model_prefix_families or self.DEFAULT_MODEL_PREFIX_FAMILIES)
         )
+        # Explicit operator/test-registered provider instances: id(provider) -> (provider_ref, family)
+        self._registered_providers: Dict[int, Tuple[Any, str]] = {}
+
+    def register_provider(self, provider: Any, family: str) -> "TrustedProviderRegistry":
+        """Explicitly register a specific provider instance (e.g. a MockProvider in tests)."""
+        if isinstance(provider, str):
+            raise TypeError("register_provider requires a provider object, not a bare string")
+        fam = (family or "").strip().lower()
+        if not fam:
+            raise ValueError("family must be a non-empty string")
+        self._registered_providers[id(provider)] = (provider, fam)
+        return self
 
     @staticmethod
     def _extract_host(base_url: Optional[str]) -> Optional[str]:
@@ -105,15 +123,25 @@ class TrustedProviderRegistry:
         host = (parsed.hostname or "").lower()
         return host or None
 
+    @staticmethod
+    def _prefix_matches(candidate: str, prefix: str) -> bool:
+        if prefix.endswith("-"):
+            return candidate.startswith(prefix)
+        return (
+            candidate == prefix
+            or candidate.startswith(prefix + "-")
+            or candidate.startswith(prefix + ".")
+            or candidate.startswith(prefix + "_")
+        )
+
     def _lookup_model_family(self, model: str) -> Optional[str]:
         m = (model or "").strip().lower()
-        # Strip optional provider prefix like "openai/gpt-4o" -> check tail too
         candidates = [m]
         if "/" in m:
             candidates.append(m.split("/", 1)[1])
         for cand in candidates:
             for prefix, fam in self._model_prefix_families:
-                if cand.startswith(prefix):
+                if self._prefix_matches(cand, prefix):
                     return fam
         return None
 
@@ -129,14 +157,34 @@ class TrustedProviderRegistry:
             model = provider_or_model
             url = base_url
             reported = (self_reported_family or "").strip().lower()
+            explicit_entry = None
         else:
             model = str(getattr(provider_or_model, "model", "") or "")
             url = base_url or getattr(provider_or_model, "base_url", None)
             reported = str(self_reported_family or getattr(provider_or_model, "family", "") or "").strip().lower()
+            entry = self._registered_providers.get(id(provider_or_model))
+            explicit_entry = entry[1] if (entry is not None and entry[0] is provider_or_model) else None
 
         host = self._extract_host(url)
         ep_fam = self._endpoint_families.get(host) if host else None
         model_fam = self._lookup_model_family(model)
+
+        if explicit_entry is not None:
+            if ep_fam and ep_fam != explicit_entry:
+                return ProviderIdentity(
+                    family=ep_fam,
+                    verified=False,
+                    source="unverified:endpoint_explicit_conflict",
+                    model=model,
+                    endpoint_host=host,
+                )
+            return ProviderIdentity(
+                family=explicit_entry,
+                verified=True,
+                source="registry:explicit_provider",
+                model=model,
+                endpoint_host=host,
+            )
 
         if ep_fam and model_fam:
             if ep_fam != model_fam:
@@ -162,20 +210,28 @@ class TrustedProviderRegistry:
                 model=model,
                 endpoint_host=host,
             )
+        if host:
+            return ProviderIdentity(
+                family=model_fam or reported or "unknown",
+                verified=False,
+                source="unverified:untrusted_endpoint",
+                model=model,
+                endpoint_host=host,
+            )
         if model_fam:
             return ProviderIdentity(
                 family=model_fam,
-                verified=True,
-                source="registry:model",
+                verified=False,
+                source="unverified:model_only_no_trusted_endpoint",
                 model=model,
-                endpoint_host=host,
+                endpoint_host=None,
             )
         return ProviderIdentity(
             family=reported or "unknown",
             verified=False,
             source="unverified:self_reported",
             model=model,
-            endpoint_host=host,
+            endpoint_host=None,
         )
 
 

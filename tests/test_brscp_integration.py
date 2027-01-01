@@ -15,6 +15,7 @@ from l11 import (
     RunRequest,
     RunStatus,
     SICJSChainLedger,
+    TrustedProviderRegistry,
 )
 from l11.adapters.brscp import BRSCPConfig, BRSCPPlugin, NonceStore
 
@@ -248,6 +249,8 @@ class TestBRSCPAttachDetach(unittest.TestCase):
             )
 
         reviewer = MockProvider(model="claude-3.5-sonnet", family="anthropic", responder=_reviewer_fn)
+        test_reg = TrustedProviderRegistry()
+        test_reg.register_provider(producer, "openai").register_provider(reviewer, "anthropic")
 
         with tempfile.TemporaryDirectory() as tmp:
             log_path = os.path.join(tmp, "integrated_chain.jsonl")
@@ -260,6 +263,7 @@ class TestBRSCPAttachDetach(unittest.TestCase):
                     require_review_on_l2=True,
                 ),
                 reviewer_provider=reviewer,
+                provider_registry=test_reg,
             )
             rt = L11Runtime(
                 fast_provider=producer,
@@ -396,6 +400,12 @@ class TestBRSCPAttachDetach(unittest.TestCase):
             )
 
         reviewer = MockProvider(model="claude-rev", family="anthropic", responder=_verbose_reviewer)
+        tiny_short = _TinyAnswerProvider(tokens=20)
+        tiny_zero = _TinyAnswerProvider(tokens=0)
+        test_reg = TrustedProviderRegistry()
+        test_reg.register_provider(tiny_short, "openai")
+        test_reg.register_provider(tiny_zero, "openai")
+        test_reg.register_provider(reviewer, "anthropic")
         plugin = BRSCPPlugin(
             config=BRSCPConfig(
                 enable_prompt_protocol=True,
@@ -404,10 +414,11 @@ class TestBRSCPAttachDetach(unittest.TestCase):
                 require_review_on_l2=True,
             ),
             reviewer_provider=reviewer,
+            provider_registry=test_reg,
         )
 
         # Case A: answer has 20 tokens -> ceiling = 10 -> reviewer uses far more -> BUDGET_EXCEEDED
-        rt_short = L11Runtime(fast_provider=_TinyAnswerProvider(tokens=20), plugins=[plugin])
+        rt_short = L11Runtime(fast_provider=tiny_short, plugins=[plugin])
         res_short = rt_short.run(
             RunRequest(
                 message="Check budget ceiling",
@@ -421,7 +432,7 @@ class TestBRSCPAttachDetach(unittest.TestCase):
 
         # Case B: answer has 0 tokens (missing usage) -> USAGE_OR_TIME_UNKNOWN without calling reviewer
         calls_before = len(reviewer.calls)
-        rt_zero = L11Runtime(fast_provider=_TinyAnswerProvider(tokens=0), plugins=[plugin])
+        rt_zero = L11Runtime(fast_provider=tiny_zero, plugins=[plugin])
         res_zero = rt_zero.run(
             RunRequest(
                 message="Check zero token usage",
@@ -664,6 +675,9 @@ class TestBRSCPAttachDetach(unittest.TestCase):
             })
 
         reviewer = MockProvider(model="claude-rev", family="anthropic", responder=_rev_fn)
+        tiny_prov = _TinyAnswerProvider()
+        test_reg = TrustedProviderRegistry()
+        test_reg.register_provider(tiny_prov, "openai").register_provider(reviewer, "anthropic")
         plugin = BRSCPPlugin(
             config=BRSCPConfig(
                 enable_prompt_protocol=True,
@@ -673,8 +687,9 @@ class TestBRSCPAttachDetach(unittest.TestCase):
                 use_fixed_review_budget=False,
             ),
             reviewer_provider=reviewer,
+            provider_registry=test_reg,
         )
-        rt = L11Runtime(fast_provider=_TinyAnswerProvider(), plugins=[plugin])
+        rt = L11Runtime(fast_provider=tiny_prov, plugins=[plugin])
         res = rt.run(
             RunRequest(
                 message="Attempt budget bypass via request metadata",

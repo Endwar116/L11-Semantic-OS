@@ -597,20 +597,28 @@ class BRSCPPlugin(L11Plugin):
             eval_res = self._contract.evaluate(review_context, envelope, self.nonce_store.snapshot())
             return self._map_review_decision(ctx, eval_res, review_context)
 
-        # D-12: Derive model families via TrustedProviderRegistry (endpoint host / model prefix)
-        # rather than trusting self-reported provider.family strings.
+        # D-12: Derive model families strictly from actual provider objects and
+        # trusted endpoint hosts (never from self-reported family or bare model
+        # name strings alone).
         reviewer_id = self.provider_registry.resolve(self.reviewer_provider)
-        producer_identities = [
-            self.provider_registry.resolve(resp.model, self_reported_family=resp.family)
-        ]
-        if ctx.council is not None:
-            for member_resp in ctx.council.member_responses.values():
-                producer_identities.append(
-                    self.provider_registry.resolve(
-                        member_resp.model,
-                        self_reported_family=member_resp.family,
-                    )
+        if ctx.producer_providers:
+            producer_identities = [
+                self.provider_registry.resolve(prov)
+                for prov in ctx.producer_providers
+            ]
+        else:
+            # Fail closed if producer provider objects were not supplied on context
+            from ..providers import ProviderIdentity
+
+            producer_identities = [
+                ProviderIdentity(
+                    family="unknown",
+                    verified=False,
+                    source="unverified:missing_producer_provider",
+                    model=resp.model,
+                    endpoint_host=None,
                 )
+            ]
 
         producer_families = {pid.family for pid in producer_identities}
         ctx.plugin_state["brscp_identity_check"] = {
@@ -619,6 +627,7 @@ class BRSCPPlugin(L11Plugin):
                 "verified": reviewer_id.verified,
                 "source": reviewer_id.source,
                 "model": reviewer_id.model,
+                "endpoint_host": reviewer_id.endpoint_host,
             },
             "producers": [
                 {
@@ -626,6 +635,7 @@ class BRSCPPlugin(L11Plugin):
                     "verified": pid.verified,
                     "source": pid.source,
                     "model": pid.model,
+                    "endpoint_host": pid.endpoint_host,
                 }
                 for pid in producer_identities
             ],

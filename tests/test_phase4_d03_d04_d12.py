@@ -289,7 +289,7 @@ class TestPhase4CompoundAndSmurfingD03D04(unittest.TestCase):
 class TestPhase4ProviderRegistryD12(unittest.TestCase):
     def test_registry_derives_family_and_rejects_spoofing_or_unknown(self) -> None:
         reg = DEFAULT_PROVIDER_REGISTRY
-        # Spoofed self-reported family on official OpenAI endpoint -> derived as openai, ignoring fake anthropic
+        # Official OpenAI endpoint + matching model -> verified=True, ignoring spoofed family
         spoof_ep = OpenAICompatibleProvider(model="gpt-4o", family="anthropic", base_url="https://api.openai.com/v1")
         id_ep = reg.resolve(spoof_ep)
         self.assertTrue(id_ep.verified)
@@ -302,6 +302,32 @@ class TestPhase4ProviderRegistryD12(unittest.TestCase):
         self.assertFalse(id_conf.verified)
         self.assertEqual(id_conf.source, "unverified:endpoint_model_conflict")
 
+        # Bare model name without trusted endpoint -> MUST be verified=False!
+        id_bare = reg.resolve("gpt-4o", self_reported_family="anthropic")
+        self.assertFalse(id_bare.verified)
+        self.assertEqual(id_bare.family, "openai")
+        self.assertEqual(id_bare.source, "unverified:model_only_no_trusted_endpoint")
+
+        # Untrusted self-hosted proxy with known model names -> MUST be verified=False!
+        proxy_a = OpenAICompatibleProvider(model="gpt-4o", family="openai", base_url="https://llm-proxy.internal.example/v1")
+        proxy_b = OpenAICompatibleProvider(model="claude-3.5-sonnet", family="anthropic", base_url="https://llm-proxy.internal.example/v1")
+        self.assertFalse(reg.resolve(proxy_a).verified)
+        self.assertEqual(reg.resolve(proxy_a).source, "unverified:untrusted_endpoint")
+        self.assertFalse(reg.resolve(proxy_b).verified)
+        self.assertEqual(reg.resolve(proxy_b).source, "unverified:untrusted_endpoint")
+
+        # Evil lookalike subdomain -> MUST be verified=False!
+        evil_ep = OpenAICompatibleProvider(model="gpt-4o", family="openai", base_url="https://api.openai.com.evil.example/v1")
+        id_evil = reg.resolve(evil_ep)
+        self.assertFalse(id_evil.verified)
+        self.assertEqual(id_evil.source, "unverified:untrusted_endpoint")
+
+        # Boundary prefix check: o3000-anything must NOT match o3!
+        id_o3000 = reg.resolve("o3000-anything")
+        self.assertFalse(id_o3000.verified)
+        self.assertEqual(id_o3000.family, "unknown")
+        self.assertEqual(id_o3000.source, "unverified:self_reported")
+
         # Unknown model & no endpoint -> falls back to self-reported with verified=False
         unknown = MockProvider(model="mystery-custom-llm", family="anthropic")
         id_unk = reg.resolve(unknown)
@@ -309,35 +335,18 @@ class TestPhase4ProviderRegistryD12(unittest.TestCase):
         self.assertEqual(id_unk.family, "anthropic")
         self.assertEqual(id_unk.source, "unverified:self_reported")
 
-    def test_brscp_reviewer_rejects_spoofed_and_unregistered_families_d12(self) -> None:
-        producer = MockProvider(model="gpt-4o", family="openai", static_response="Candidate answer " * 20)
-        # Reviewer claims family="anthropic" but runs gpt-4o-mini -> registry derives openai == producer -> rejected!
-        spoof_reviewer = MockProvider(model="gpt-4o-mini", family="anthropic", static_response="{}")
-        plugin_spoof = BRSCPPlugin(
-            config=BRSCPConfig(
-                enable_prompt_protocol=True,
-                enable_code_gates=False,
-                enable_external_reviewer=True,
-                require_review_on_l2=True,
-                use_fixed_review_budget=True,
-            ),
-            reviewer_provider=spoof_reviewer,
-        )
-        rt1 = L11Runtime(fast_provider=producer, plugins=[plugin_spoof])
-        r1 = rt1.run(
-            RunRequest(
-                message="Execute production billing cutover",
-                requirements=[{"id": "R1", "text": "Safe"}],
-                evidence=[{"id": "E1", "text": "Evidence"}],
-            )
-        )
-        self.assertEqual(r1.status, RunStatus.HELD)
-        self.assertEqual(r1.plugin_state["brscp_external_review"]["reason"], "MODEL_IDENTITY_UNVERIFIED")
-        self.assertEqual(len(spoof_reviewer.calls), 0)
+    def test_brscp_reviewer_rejects_unregistered_mocks_and_untrusted_proxy_d12(self) -> None:
+        def _ok_review(prompt: str, system: str, json_mode: bool) -> str:
+            payload = json.loads(prompt)
+            return json.dumps({
+                "review_id": payload["review_id"],
+                "checks": [{"requirement_id": "R1", "verdict": "SUPPORTED", "evidence_ids": ["E1"], "reason": "ok"}],
+            })
 
-        # Unregistered reviewer model -> verified=False -> rejected fail-closed!
-        unreg_reviewer = MockProvider(model="opaque-private-box-v1", family="anthropic", static_response="{}")
-        plugin_unreg = BRSCPPlugin(
+        # 1. Default registry rejects unregistered MockProviders even with official-looking model names!
+        producer = MockProvider(model="gpt-4o", family="openai", static_response="Candidate answer " * 20)
+        unreg_reviewer = MockProvider(model="claude-3.5-sonnet", family="anthropic", responder=_ok_review)
+        plugin_default = BRSCPPlugin(
             config=BRSCPConfig(
                 enable_prompt_protocol=True,
                 enable_code_gates=False,
@@ -347,7 +356,35 @@ class TestPhase4ProviderRegistryD12(unittest.TestCase):
             ),
             reviewer_provider=unreg_reviewer,
         )
-        rt2 = L11Runtime(fast_provider=producer, plugins=[plugin_unreg])
+        rt1 = L11Runtime(fast_provider=producer, plugins=[plugin_default])
+        r1 = rt1.run(
+            RunRequest(
+                message="Execute production billing cutover",
+                requirements=[{"id": "R1", "text": "Safe"}],
+                evidence=[{"id": "E1", "text": "Evidence"}],
+            )
+        )
+        self.assertEqual(r1.status, RunStatus.HELD)
+        self.assertEqual(r1.plugin_state["brscp_external_review"]["reason"], "MODEL_IDENTITY_UNVERIFIED")
+        self.assertEqual(len(unreg_reviewer.calls), 0)
+
+        # 2. Producer identity comes from provider object + base_url, NOT bare resp.model string:
+        #    a mock carrying an untrusted proxy base_url is rejected even with model="gpt-4o"
+        proxy_producer = MockProvider(model="gpt-4o", family="openai", static_response="Candidate answer " * 20)
+        proxy_producer.base_url = "https://llm-proxy.internal.example/v1"  # type: ignore[attr-defined]
+        proxy_reviewer = MockProvider(model="claude-3.5-sonnet", family="anthropic", responder=_ok_review)
+        proxy_reviewer.base_url = "https://llm-proxy.internal.example/v1"  # type: ignore[attr-defined]
+        plugin_proxy = BRSCPPlugin(
+            config=BRSCPConfig(
+                enable_prompt_protocol=True,
+                enable_code_gates=False,
+                enable_external_reviewer=True,
+                require_review_on_l2=True,
+                use_fixed_review_budget=True,
+            ),
+            reviewer_provider=proxy_reviewer,
+        )
+        rt2 = L11Runtime(fast_provider=proxy_producer, plugins=[plugin_proxy])
         r2 = rt2.run(
             RunRequest(
                 message="Execute production billing cutover",
@@ -357,7 +394,34 @@ class TestPhase4ProviderRegistryD12(unittest.TestCase):
         )
         self.assertEqual(r2.status, RunStatus.HELD)
         self.assertEqual(r2.plugin_state["brscp_external_review"]["reason"], "MODEL_IDENTITY_UNVERIFIED")
-        self.assertEqual(len(unreg_reviewer.calls), 0)
+        self.assertEqual(r2.plugin_state["brscp_identity_check"]["producers"][0]["source"], "unverified:untrusted_endpoint")
+        self.assertEqual(len(proxy_reviewer.calls), 0)
+
+        # 3. Explicit test registration allows verified cross-family review without loosening default registry
+        test_reg = TrustedProviderRegistry()
+        test_reg.register_provider(producer, "openai").register_provider(unreg_reviewer, "anthropic")
+        plugin_reg = BRSCPPlugin(
+            config=BRSCPConfig(
+                enable_prompt_protocol=True,
+                enable_code_gates=False,
+                enable_external_reviewer=True,
+                require_review_on_l2=True,
+                use_fixed_review_budget=True,
+            ),
+            reviewer_provider=unreg_reviewer,
+            provider_registry=test_reg,
+        )
+        rt3 = L11Runtime(fast_provider=producer, plugins=[plugin_reg])
+        r3 = rt3.run(
+            RunRequest(
+                message="Execute production billing cutover",
+                requirements=[{"id": "R1", "text": "Safe"}],
+                evidence=[{"id": "E1", "text": "Evidence"}],
+            )
+        )
+        self.assertEqual(r3.status, RunStatus.DELIVERED)
+        self.assertEqual(r3.plugin_state["brscp_identity_check"]["producers"][0]["source"], "registry:explicit_provider")
+        self.assertEqual(r3.plugin_state["brscp_identity_check"]["reviewer"]["source"], "registry:explicit_provider")
 
 
 if __name__ == "__main__":

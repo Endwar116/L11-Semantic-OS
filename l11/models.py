@@ -213,6 +213,7 @@ class RunContext:
     task_id_valid: bool = False
     persisted_high_water_tier: Optional[str] = None
     compound_floor_tier: Optional[str] = None
+    producer_providers: List[Any] = field(default_factory=list)
 
     def add_trace(self, stage: str, status: str, **data: Any) -> None:
         entry = {"stage": stage, "attempt": self.attempt, "status": status}

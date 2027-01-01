@@ -483,11 +483,17 @@ class L11Runtime:
                     convergence_suffix=protocol_suffix,
                 )
                 ctx.response = ctx.council.synthesized
+                ctx.producer_providers = [
+                    m.provider
+                    for m in self.council.members
+                    if m.name in ctx.council.member_responses
+                ] + [self.council.convergence_provider]
             else:
                 ctx.response = self.fast_provider.generate(
                     prompt,
                     system=self.config.fast_system_prompt,
                 )
+                ctx.producer_providers = [self.fast_provider]
 
             ctx.add_trace(
                 "execute",
