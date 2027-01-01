@@ -18,6 +18,8 @@ from .models import RunContext, RunStatus
 
 _TASK_ID_RE = re.compile(r"^(?:[A-Z]+-)?[A-Z]{1,2}-[1-9][0-9]{0,2}$")
 _EXT_ID_RE = re.compile(r"^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+/[a-z][a-z0-9-]*$")
+_TYPED_LINK_TYPE_RE = re.compile(r"^[a-z][a-z0-9-]*:[A-Za-z][A-Za-z0-9._/-]*$")
+_SUBTRACK_CODE_RE = re.compile(r"^[A-Z]{1,2}$")
 _TIER_ORDER = {"L0": 0, "L1": 1, "L2": 2}
 _TIER_RE = re.compile(r"\bbrscp_tier=(L[012])\b")
 _SIMULATED_VERIFIER_PREFIXES = ("mock://", "mock-reviewer://", "sim://", "simulated://")
@@ -121,6 +123,73 @@ class SICJSChainLedger:
                     highest = tier
         return highest
 
+    def mint_subtrack_task_id(self, parent_task_id: str, *, code: str = "ST") -> str:
+        """Allocate a fresh, monotonic, schema-valid child task.id for a subtrack.
+
+        Preserves the parent's uppercase prefix (e.g. ``LOS`` from ``LOS-RT-1``)
+        and scans existing ledger entries so IDs are never reused (G-001).
+        """
+        if not self.is_valid_task_id(parent_task_id):
+            raise ValueError(f"Invalid parent_task_id for SIC-JS 4.1: {parent_task_id!r}")
+        if not _SUBTRACK_CODE_RE.match(code):
+            raise ValueError(f"Subtrack code must be 1-2 uppercase ASCII letters: {code!r}")
+
+        parts = parent_task_id.split("-")
+        prefix = f"{parts[0]}-{code}-" if len(parts) == 3 else f"{code}-"
+
+        used_ids = set()
+        max_serial = 0
+        for row in self.read_entries():
+            pkt = row.get("packet")
+            if not isinstance(pkt, dict):
+                continue
+            task = pkt.get("task")
+            if not isinstance(task, dict):
+                continue
+            tid = task.get("id")
+            if isinstance(tid, str):
+                used_ids.add(tid)
+                if tid.startswith(prefix):
+                    tail = tid[len(prefix):]
+                    if tail.isdigit():
+                        max_serial = max(max_serial, int(tail))
+
+        serial = max_serial + 1
+        while serial <= 999:
+            candidate = f"{prefix}{serial}"
+            if candidate != parent_task_id and candidate not in used_ids:
+                return candidate
+            serial += 1
+        raise ValueError(f"Exhausted SIC-JS 4.1 subtrack serial range (1-999) for prefix {prefix!r}")
+
+    @staticmethod
+    def _sanitize_typed_links(raw_links: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Keep only schema-valid SIC-JS 4.1 typedLink dicts, deduplicated in order."""
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for item in raw_links:
+            if not isinstance(item, dict):
+                continue
+            ltype = item.get("type")
+            target = item.get("target_ref")
+            if not (isinstance(ltype, str) and _TYPED_LINK_TYPE_RE.match(ltype)):
+                continue
+            if not (isinstance(target, str) and target):
+                continue
+            clean: Dict[str, Any] = {
+                "type": ltype,
+                "target_ref": target,
+            }
+            if "target_type" in item and (item["target_type"] is None or isinstance(item["target_type"], str)):
+                clean["target_type"] = item["target_type"]
+            if "source_ref" in item and (item["source_ref"] is None or isinstance(item["source_ref"], str)):
+                clean["source_ref"] = item["source_ref"]
+            dedup_key = (clean["type"], clean["target_ref"], clean.get("source_ref"))
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                out.append(clean)
+        return out
+
     def verify(self) -> Dict[str, Any]:
         """Verify frozen schema hash, envelope hash chain, packet schema, and history."""
         return _sicjs.verify_log(self.log_path)
@@ -138,23 +207,40 @@ class SICJSChainLedger:
     ) -> Dict[str, Any]:
         """Build a valid SIC-JS 4.1 packet for an L11 run and append it fail-closed.
 
-        Enforces A-004 (No Sole Self-Certification) and P1-d: by default
-        (`approval_verifier is None`), plain string refs can NEVER produce
-        `task.status = "completed"` or `attestation_level = "independently_verified"`.
+        Enforces A-004 (No Sole Self-Certification), P1-d (`approval_verifier`
+        required for completion), and D-05 (locks initial `task.deliverable`
+        across repeated runs on the same `task.id`; links subtrack child tasks
+        back to `parent_task_id` via `relation.links`).
         """
         rows = self.read_entries()
         next_round = (rows[-1]["packet"]["round"] + 1) if rows else 1
         upstream = rows[-1]["hash"][7:23] if rows else None
         ts = _sicjs.now_iso(self.tz_hours)
 
-        task_id = _normalize_task_id(ctx.request.task_id, next_round)
-        # Preserve created_round if continuing the same task_id
+        parent_tid = (
+            ctx.request.parent_task_id
+            if self.is_valid_task_id(ctx.request.parent_task_id)
+            else None
+        )
+        if parent_tid is not None and (
+            not self.is_valid_task_id(ctx.request.task_id)
+            or ctx.request.task_id == parent_tid
+        ):
+            # Subtrack runs must never collide with parent_task_id
+            task_id = self.mint_subtrack_task_id(parent_tid)
+        else:
+            task_id = _normalize_task_id(ctx.request.task_id, next_round)
+
+        # Preserve created_round and lock initial deliverable if continuing the same task_id
         created_round = next_round
+        locked_deliverable: Optional[str] = None
         prev_status = None
         for row in rows:
             t = row["packet"].get("task")
             if isinstance(t, dict) and t.get("id") == task_id:
                 created_round = t.get("created_round", created_round)
+                if locked_deliverable is None and isinstance(t.get("deliverable"), str) and t.get("deliverable"):
+                    locked_deliverable = t["deliverable"]
                 prev_status = t.get("status")
 
         priority = ctx.request.task_priority if ctx.request.task_priority in ("P0", "P1", "P2") else "P1"
@@ -189,13 +275,41 @@ class SICJSChainLedger:
 
         if prev_status in ("completed", "dismissed"):
             # Terminal states cannot reopen; mint a fresh task id if caller reused one
-            task_id = _normalize_task_id(None, next_round)
+            task_id = (
+                self.mint_subtrack_task_id(parent_tid)
+                if parent_tid is not None
+                else _normalize_task_id(None, next_round)
+            )
             created_round = next_round
+            locked_deliverable = None
             task_status = "completed" if can_complete else "in_progress"
         elif can_complete:
             task_status = "completed"
         else:
             task_status = "in_progress"
+
+        # D-05: Lock initial task.deliverable across repeated runs on the same task_id
+        # so route/status changes never mutate task.deliverable without task_revision_approved.
+        if locked_deliverable is not None:
+            task_deliverable = locked_deliverable
+        else:
+            explicit_deliv = (ctx.request.task_deliverable or "").strip()
+            task_deliverable = explicit_deliv or f"L11 governed response for {task_id}"
+
+        # D-05: Build schema-valid relation.links (subtrack -> parent + caller links)
+        raw_links: List[Dict[str, Any]] = []
+        if parent_tid is not None and parent_tid != task_id:
+            raw_links.append(
+                {
+                    "type": "sic:subtask_of",
+                    "target_ref": f"task://{parent_tid}",
+                    "target_type": "task",
+                    "source_ref": f"task://{task_id}",
+                }
+            )
+        if ctx.request.relation_links:
+            raw_links.extend(ctx.request.relation_links)
+        relation_links = self._sanitize_typed_links(raw_links)
 
         # Build extensions list cleanly
         extensions: List[Dict[str, Any]] = [
@@ -274,7 +388,7 @@ class SICJSChainLedger:
             "task": {
                 "id": task_id,
                 "title": explicit_goal[:120] or task_id,
-                "deliverable": f"L11 {ctx.route.value} response ({status.value})",
+                "deliverable": task_deliverable,
                 "status": task_status,
                 "created_round": created_round,
                 "owner": self.agent_name,
@@ -300,7 +414,7 @@ class SICJSChainLedger:
                 "anchor_memory": None,
                 "linked_entities": list(attached_plugins or []),
                 "upstream": upstream,
-                "links": [],
+                "links": relation_links,
             },
             "event": {
                 "timestamp": ts,

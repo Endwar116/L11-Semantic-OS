@@ -116,6 +116,36 @@ class L11Runtime:
                 return p
         return None
 
+    def create_subtrack_request(
+        self,
+        parent_task_id: str,
+        message: str,
+        *,
+        code: str = "ST",
+        task_deliverable: Optional[str] = None,
+        **kwargs: Any,
+    ) -> RunRequest:
+        """Build a RunRequest for a compound subtrack with its own child task.id.
+
+        Mints a monotonic, schema-valid child ``task_id`` when ``chain_ledger``
+        is attached and sets ``parent_task_id`` so the ledger emits a
+        ``sic:subtask_of`` entry in ``relation.links`` (Phase 3 D-05).
+        """
+        if not SICJSChainLedger.is_valid_task_id(parent_task_id):
+            raise ValueError(f"Invalid parent_task_id for SIC-JS 4.1: {parent_task_id!r}")
+        if self.chain_ledger is not None:
+            child_task_id = self.chain_ledger.mint_subtrack_task_id(parent_task_id, code=code)
+        else:
+            parts = parent_task_id.split("-")
+            child_task_id = f"{parts[0]}-{code}-1" if len(parts) == 3 else f"{code}-1"
+        return RunRequest(
+            message=message,
+            task_id=child_task_id,
+            parent_task_id=parent_task_id,
+            task_deliverable=task_deliverable,
+            **kwargs,
+        )
+
     # ── Pipeline Execution ───────────────────────────────────────────────────
 
     def run(self, request: Union[str, RunRequest]) -> RunResult:

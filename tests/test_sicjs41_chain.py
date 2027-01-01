@@ -52,9 +52,10 @@ class TestSICJS41Chain(unittest.TestCase):
             self.assertEqual(r1.chain_receipt["packet"]["task"]["status"], "in_progress")
             self.assertEqual(r2.chain_receipt["packet"]["task"]["status"], "in_progress")
 
-            # Verify full chain via frozen verifier
+            # Verify full chain via frozen verifier (zero errors AND zero warnings under D-05)
             verification = rt.chain_ledger.verify()
             self.assertTrue(verification["pass"], verification)
+            self.assertEqual(verification["warnings"], [], verification)
             self.assertEqual(verification["entries"], 3)
             self.assertEqual(
                 rt.chain_ledger.schema_sha256,
@@ -244,6 +245,118 @@ class TestSICJS41Chain(unittest.TestCase):
             self.assertEqual(r2.chain_receipt["packet"]["task"]["status"], "in_progress")
             self.assertEqual(r2.chain_receipt["packet"]["assurance"]["attestation_level"], "chained")
             self.assertTrue(ledger.verify()["pass"])
+
+    def test_d05_initial_deliverable_locked_across_route_and_status_changes(self) -> None:
+        """D-05: Repeating the same task.id across fast/council/rejected routes keeps initial task.deliverable locked with 0 warnings."""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "deliverable_lock.jsonl")
+            rt = L11Runtime.create_default_mock(chain_log_path=log_path)
+
+            r1 = rt.run(
+                RunRequest(
+                    message="What is 2 + 2?",
+                    task_id="LOS-DL-1",
+                    task_deliverable="Initial locked deliverable for LOS-DL-1",
+                    user="Endwar116",
+                )
+            )
+            # Round 2 switches route (council) AND supplies a different task_deliverable
+            r2 = rt.run(
+                RunRequest(
+                    message="Design a 3-year enterprise AI governance architecture with compliance roadmap and risk boundaries.",
+                    task_id="LOS-DL-1",
+                    task_deliverable="Attempted overwritten deliverable",
+                    user="Endwar116",
+                )
+            )
+            # Round 3 hits encoding gate (status=rejected) on the same task_id
+            r3 = rt.run(
+                RunRequest(
+                    message="🔥💀☠️🚫⚠️❌🛑🔒",
+                    task_id="LOS-DL-1",
+                    user="Endwar116",
+                )
+            )
+
+            expected = "Initial locked deliverable for LOS-DL-1"
+            self.assertEqual(r1.chain_receipt["packet"]["task"]["deliverable"], expected)
+            self.assertEqual(r2.chain_receipt["packet"]["task"]["deliverable"], expected)
+            self.assertEqual(r3.chain_receipt["packet"]["task"]["deliverable"], expected)
+            self.assertEqual(r1.chain_receipt["packet"]["task"]["created_round"], 1)
+            self.assertEqual(r2.chain_receipt["packet"]["task"]["created_round"], 1)
+            self.assertEqual(r3.chain_receipt["packet"]["task"]["created_round"], 1)
+
+            ver = rt.chain_ledger.verify()
+            self.assertTrue(ver["pass"], ver)
+            self.assertEqual(ver["errors"], [], ver)
+            self.assertEqual(ver["warnings"], [], ver)
+
+    def test_d05_compound_subtracks_mint_independent_child_task_ids_and_relation_links(self) -> None:
+        """D-05: Compound subtracks receive distinct monotonic child task.ids linked back to parent via relation.links."""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "subtracks.jsonl")
+            rt = L11Runtime.create_default_mock(chain_log_path=log_path)
+
+            parent = rt.run(
+                RunRequest(
+                    message="Parent compound orchestration task",
+                    task_id="LOS-CP-1",
+                    task_deliverable="Compound task root",
+                    user="Endwar116",
+                )
+            )
+            self.assertEqual(parent.chain_receipt["packet"]["task"]["id"], "LOS-CP-1")
+
+            req_a = rt.create_subtrack_request(
+                "LOS-CP-1",
+                "Subtask A: convert timestamp to RFC 3339.",
+                task_deliverable="Subtask A RFC 3339 response",
+                user="Endwar116",
+            )
+            res_a = rt.run(req_a)
+
+            req_b = rt.create_subtrack_request(
+                "LOS-CP-1",
+                "Subtask B: Design a 3-year enterprise AI governance architecture with compliance roadmap and risk boundaries.",
+                task_deliverable="Subtask B governance plan",
+                user="Endwar116",
+            )
+            res_b = rt.run(req_b)
+
+            # Direct call passing colliding task_id == parent_task_id must auto-mint a distinct child task_id
+            res_c = rt.run(
+                RunRequest(
+                    message="Subtask C: colliding ID guard test",
+                    task_id="LOS-CP-1",
+                    parent_task_id="LOS-CP-1",
+                    user="Endwar116",
+                )
+            )
+
+            pkt_a = res_a.chain_receipt["packet"]
+            pkt_b = res_b.chain_receipt["packet"]
+            pkt_c = res_c.chain_receipt["packet"]
+
+            self.assertEqual(pkt_a["task"]["id"], "LOS-ST-1")
+            self.assertEqual(pkt_b["task"]["id"], "LOS-ST-2")
+            self.assertEqual(pkt_c["task"]["id"], "LOS-ST-3")
+
+            for pkt, cid in ((pkt_a, "LOS-ST-1"), (pkt_b, "LOS-ST-2"), (pkt_c, "LOS-ST-3")):
+                self.assertIn(
+                    {
+                        "type": "sic:subtask_of",
+                        "target_ref": "task://LOS-CP-1",
+                        "target_type": "task",
+                        "source_ref": f"task://{cid}",
+                    },
+                    pkt["relation"]["links"],
+                )
+
+            ver = rt.chain_ledger.verify()
+            self.assertTrue(ver["pass"], ver)
+            self.assertEqual(ver["errors"], [], ver)
+            self.assertEqual(ver["warnings"], [], ver)
+            self.assertEqual(ver["entries"], 4)
 
 
 if __name__ == "__main__":

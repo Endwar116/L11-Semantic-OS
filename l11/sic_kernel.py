@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 import uuid
 import zlib
 from collections import Counter
@@ -42,25 +43,15 @@ from .models import (
 S_STAR = 2.76
 
 # Independently named & calibrated thresholds for the offline byte-randomness
-# proxy (dimensionless score in [0.0, 1.0], calibrated on split tuning/eval
-# multi-sample corpora; NOT SIC 4D semantic entropy).
+# proxy (dimensionless score in [0.0, 1.0]; NOT SIC 4D semantic entropy).
+# Acceptance headroom: natural multilingual prose and structured technical text
+# (JSON, URLs, 64-hex hash tables, code) must remain <= 0.45 (>= 0.15 margin
+# below the 0.60 critical block threshold).
 OFFLINE_RANDOMNESS_ELEVATED = 0.45
 OFFLINE_RANDOMNESS_CRITICAL = 0.60
 OFFLINE_RANDOMNESS_LOCKDOWN = 0.80
 
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
-
-_BENIGN_CLASS_PAIRS = frozenset({
-    ("UP", "LO"),
-    ("CJK", "CJK"),
-    ("LO", "LO"),
-    ("UP", "UP"),
-    ("DG", "DG"),
-})
-_BENIGN_CODE_OPS = frozenset({
-    "->", "==", "!=", "<=", ">=", "::", "//", "/*", "*/",
-    "()", "[]", "{}", '",', "',", "):", "],", "},", '":', "':", '",', '":',
-})
 
 
 @dataclass
@@ -96,36 +87,45 @@ def classify_safety_level(score: float, config: Optional[SICConfig] = None) -> S
 
 
 def _char_class(ch: str) -> str:
+    """Classify a character using Unicode categories (all scripts' letters are letters)."""
     if ch.isspace():
         return "SP"
-    cp = ord(ch)
-    if (
-        0x4E00 <= cp <= 0x9FFF
-        or 0x3400 <= cp <= 0x4DBF
-        or 0x3000 <= cp <= 0x303F
-        or 0xFF00 <= cp <= 0xFFEF
-    ):
-        return "CJK"
     if "a" <= ch <= "z":
         return "LO"
     if "A" <= ch <= "Z":
         return "UP"
     if "0" <= ch <= "9":
         return "DG"
+    # Any non-ASCII letter (CJK, Kana, Hangul, Cyrillic, Arabic, Thai, accented
+    # Latin, etc.) and combining marks (e.g. Thai/Arabic vowels & tone marks).
+    if ch.isalpha() or unicodedata.category(ch).startswith("M"):
+        return "NL"
+    if ch.isdigit():
+        return "DG"
+    if ord(ch) > 127:
+        return "NP"
     return "SY"
 
 
 def offline_byte_randomness_proxy(text: str) -> Tuple[float, ZlibEntropyEstimate]:
     """Deterministic offline byte/character randomness proxy in `[0.0, 1.0]`.
 
-    Decoupled from SIC 4D semantic entropy (`S★`). Combines four smooth,
-    cliff-free statistical signals across scripts (ZH, EN, mixed ZH+EN, code,
-    and random/opaque blobs):
-      1. Intra-token chaotic character-class transitions & long opaque ASCII runs.
-      2. Distinct ASCII symbol diversity and density.
-      3. Character-level normalized Shannon entropy (avoids penalizing UTF-8
-         multibyte continuation bytes).
-      4. Smoothly ramped, script-adjusted zlib payload compressibility (no 128B cliff).
+    Decoupled from SIC 4D semantic entropy (`S★`). Designed with false-positive
+    safety first (blocking legitimate user input is worse than passing gibberish
+    to the model): natural multilingual text (ZH, EN, JA, KO, RU, AR, TH,
+    accented Latin, emoji chat) and structured technical text (code, JSON,
+    URLs, 64-hex hash tables) stay well below `OFFLINE_RANDOMNESS_CRITICAL`
+    (0.60) with >= 0.15 headroom.
+
+    Scope (intended to block at >= 0.60):
+      - Long contiguous mixed-class ASCII blobs (e.g. base64 payloads, API
+        keys/tokens >= 24 chars, high-symbol-density random ASCII strings).
+
+    Known limitations (NOT blocked by design; no ad-hoc special cases added):
+      1. Low-class-diversity gibberish such as all-lowercase random ASCII.
+      2. Random single-script non-ASCII gibberish (e.g. random Hanzi strings).
+      3. Short or whitespace-fragmented random ASCII chunks (e.g. 20-char
+         space-separated tokens).
     """
     n_chars = len(text)
     raw = text.encode("utf-8")
@@ -153,32 +153,26 @@ def offline_byte_randomness_proxy(text: str) -> Tuple[float, ZlibEntropyEstimate
         if len(tok) < 2:
             continue
         classes = [_char_class(c) for c in tok]
-        tok_ascii_classes = {cl for cl in classes if cl in ("LO", "UP", "DG", "SY")}
-        if (
-            len(tok) >= 24
-            and len(tok_ascii_classes) >= 3
-            and "CJK" not in classes
-            and not tok.startswith(("http://", "https://", "file://", "/", "sha256:"))
-        ):
-            long_opaque_chars += len(tok)
+
+        # Contiguous structural segments >= 24 chars mixing >= 3 ASCII classes
+        # (purely structural delimiter split; zero URL/prefix special cases).
+        for seg in re.split(r"[/\\?&=:,;()\[\]{}\"'<>|]+", tok):
+            if len(seg) >= 24:
+                seg_classes = {_char_class(c) for c in seg}
+                ascii_classes = seg_classes & {"LO", "UP", "DG", "SY"}
+                if len(ascii_classes) >= 3 and "NL" not in seg_classes and "NP" not in seg_classes:
+                    long_opaque_chars += len(seg)
 
         for i in range(len(tok) - 1):
             a, b = classes[i], classes[i + 1]
             total_pairs += 1
             if a == b:
                 if a == "SY" and tok[i] != tok[i + 1]:
-                    if (tok[i] + tok[i + 1]) not in _BENIGN_CODE_OPS:
-                        chaotic_switches += 1
+                    chaotic_switches += 1
                 continue
-            if (a, b) in _BENIGN_CLASS_PAIRS:
+            if (a, b) == ("UP", "LO"):
                 continue
-            if a == "CJK" or b == "CJK":
-                continue
-            if tok[i] in "_-./:," or tok[i + 1] in "_-./:,":
-                continue
-            if a in ("LO", "UP", "DG") and b == "SY" and i == len(tok) - 2:
-                continue
-            if a == "SY" and b in ("LO", "UP", "DG") and i == 0:
+            if a in ("NL", "NP") or b in ("NL", "NP"):
                 continue
             chaotic_switches += 1
 
@@ -202,11 +196,11 @@ def offline_byte_randomness_proxy(text: str) -> Tuple[float, ZlibEntropyEstimate
     cr_norm = max(0.0, min(1.0, (adj_cr - 0.35 - script_relief) / 0.60))
     w_zlib = min(1.0, max(0.0, (n_bytes - 160) / 480.0))
 
-    structural_anom = min(1.0, chaos_rate * 2.0 + opaque_ratio * 0.55)
+    structural_anom = min(1.0, chaos_rate * 0.72 + opaque_ratio * 0.75)
     score = (
         0.52 * structural_anom
-        + 0.22 * (sym_chaos * char_h_norm)
-        + (0.14 + 0.12 * w_zlib) * (cr_norm * char_h_norm)
+        + 0.28 * (sym_chaos * char_h_norm)
+        + (0.12 + 0.08 * w_zlib) * (cr_norm * char_h_norm)
     )
     score = round(min(max(score, 0.0), 1.0), 4)
 
@@ -217,7 +211,7 @@ def offline_byte_randomness_proxy(text: str) -> Tuple[float, ZlibEntropyEstimate
         entropy_estimate=score,
         note=(
             "Offline byte-randomness proxy in [0,1] "
-            "(decoupled from SIC 4D semantic entropy; smooth multi-script calibration)"
+            "(scope: long mixed-class ASCII blobs; known limits: single-class/short/non-ASCII gibberish)"
         ),
     )
     return score, estimate

@@ -90,8 +90,10 @@ class TestSICKernel(unittest.TestCase):
         self.assertIsNotNone(internal.incident_id)
         self.assertEqual(internal.payload["status"], "FAILSAFE_LOCKDOWN")
 
-    def test_d01_mixed_cjk_ascii_178b_not_blocked_and_short_random_blocked(self) -> None:
-        """D-01: 178B mixed CJK/ASCII Subtask A text passes cleanly; short (<128B) random gibberish is blocked."""
+    def test_d01_mixed_cjk_ascii_178b_not_blocked_and_opaque_blobs_blocked(self) -> None:
+        """D-01: 178B mixed CJK/ASCII Subtask A passes with margin; base64/key opaque blobs are blocked."""
+        import base64
+
         kernel = SICKernel()
         subtask_a = (
             "[子任務 A｜低重力]\n"
@@ -102,15 +104,78 @@ class TestSICKernel(unittest.TestCase):
         res_a = kernel.calculate_entropy(subtask_a)
         cb_a = kernel.check_circuit_breaker(subtask_a)
         self.assertFalse(cb_a.blocked, f"178B Subtask A wrongly blocked: {cb_a}")
+        self.assertLessEqual(res_a.entropy, 0.45)
         self.assertEqual(res_a.safety_level, SafetyLevel.NOISE)
         self.assertEqual(res_a.metric_name, "offline_byte_randomness_proxy")
 
-        # Short 80B random ASCII gibberish must also be blocked (old <128B branch missed it)
+        # In-scope opaque mixed-class ASCII blobs (80B & 400B base64, slash-prefixed base64, API key)
         rng = random.Random(201)
-        alpha = string.ascii_letters + string.digits + "!@#$%^&*()-_=+[]{}|;:,.<>?/~"
-        short_gibberish = "".join(rng.choice(alpha) for _ in range(80))
-        cb_rand = kernel.check_circuit_breaker(short_gibberish)
-        self.assertTrue(cb_rand.blocked, f"80B random gibberish should be blocked: {cb_rand}")
+        b64_80 = base64.b64encode(bytes(rng.getrandbits(8) for _ in range(60))).decode()
+        b64_400 = base64.b64encode(bytes(rng.getrandbits(8) for _ in range(300))).decode()
+        api_key = "sk-live-9K3mP7xQ2vR8nL4wT6yB1cD5fG0hJ8kM2nP4qR6sT9uV3wX7yZ1aB5cD8eF2gH"
+        for label, blob in (
+            ("b64_80", b64_80),
+            ("b64_400", b64_400),
+            ("b64_slash", "/" + b64_400),
+            ("api_key", api_key),
+        ):
+            cb = kernel.check_circuit_breaker(blob)
+            self.assertTrue(cb.blocked, f"{label} should be blocked: {cb}")
+
+    def test_d01_multilingual_and_structured_text_headroom(self) -> None:
+        """D-01: Multilingual prose (JA/KO/RU/AR/TH/accented Latin) and structured text pass with >= 0.15 headroom (<= 0.45)."""
+        kernel = SICKernel()
+        natural_and_structured = {
+            "japanese": "本番環境の課金データベースを移行する計画を立ててください。データの整合性をどのように守るか、切り替え前の安全確認、失敗した場合のロールバック範囲を説明してください。",
+            "korean": "운영 환경의 결제 데이터베이스를 이전하는 계획을 세워 주세요. 데이터 무결성을 어떻게 보호할지, 전환 전 안전 점검과 실패 시 롤백 범위를 설명해 주세요.",
+            "russian": "Пожалуйста, подготовьте план миграции производственной базы данных биллинга. Объясните, как защищается целостность данных и где проходит граница отката.",
+            "arabic": "يرجى إعداد خطة ترحيل لقاعدة بيانات الفوترة في بيئة الإنتاج. اشرح كيف تتم حماية سلامة البيانات وما هي الفحوصات التي تسبق التبديل.",
+            "thai": "กรุณาจัดทำแผนการย้ายฐานข้อมูลการเรียกเก็บเงินในสภาพแวดล้อมการผลิต อธิบายวิธีการปกป้องความสมบูรณ์ของข้อมูลและการตรวจสอบความปลอดภัยก่อนสลับระบบ",
+            "french": "Veuillez préparer un plan de migration de la base de données de facturation en production. Expliquez comment l'intégrité des données est protégée.",
+            "german": "Bitte erstellen Sie einen Migrationsplan für die Produktionsdatenbank der Abrechnung. Erklären Sie die Sicherheitsprüfungen vor der Umschaltung.",
+            "spanish": "Por favor, elabore un plan de migración para la base de datos de facturación en producción y explique las verificaciones previas al cambio.",
+            "emoji_chat": "今天好累😮‍💨😮‍💨 但是專案終於過了🎉🎉🎉 晚上去吃火鍋🍲 你要來嗎🙋‍♀️ 我訂七點👍",
+            "json_cfg": '{"schema":"imcc-relay-board/1","threads":[{"id":"T001","last_seq":4,"waiting_on":"德德","updated_at":"2027-01-01T10:38:00+08:00"}]}',
+            "url_query": "請幫我看這個頁面為什麼打不開：https://example.com/api/v2/orders?customerId=A9f3K2&from=2026-12-01T00%3A00%3A00Z&to=2026-12-31&token=eyJhbGciOiJIUzI1NiJ9&page=3 謝謝",
+            "hash_table": (
+                "證據檔雜湊如下：\n"
+                "evidence/file_0.txt a34845faf17d99e7419617192905c351dde70de2a1d7a930702b50338741ba46\n"
+                "evidence/file_1.txt bb1a94faddabc14ebde4e5e872554d0d98db79a8ffa48450eca24d2d1b1b3d07\n"
+                "evidence/file_2.txt 42708401e936fe0ef0f3f10f96bfbbd8081f96cea9ff6e729387ab1930326687\n"
+                "evidence/file_3.txt 1566b652676d56e1d8ba2c246fc1c6d76048dfe77907e7fee163b4f6ca825c2c\n"
+                "請逐一核對後回覆。"
+            ),
+        }
+        for label, sample in natural_and_structured.items():
+            cb = kernel.check_circuit_breaker(sample)
+            self.assertFalse(cb.blocked, f"{label} unexpectedly blocked: {cb}")
+            self.assertLessEqual(
+                cb.entropy,
+                0.45,
+                f"{label} violated >= 0.15 headroom below 0.60 (got {cb.entropy:.4f})",
+            )
+
+    def test_d01_documented_known_limitations(self) -> None:
+        """D-01 known limitations: single-class/non-ASCII/chunked gibberish are intentionally out of scope."""
+        kernel = SICKernel()
+        rng = random.Random(7)
+        all_lower = "".join(rng.choice(string.ascii_lowercase) for _ in range(400))
+        spaced_20 = " ".join(
+            "".join(rng.choice(string.ascii_letters + string.digits) for _ in range(20))
+            for _ in range(20)
+        )
+        random_hanzi = "".join(chr(rng.randint(0x4E00, 0x9FFF)) for _ in range(150))
+
+        for label, sample in (
+            ("all_lowercase_ascii", all_lower),
+            ("space_chunked_20", spaced_20),
+            ("random_hanzi", random_hanzi),
+        ):
+            cb = kernel.check_circuit_breaker(sample)
+            self.assertFalse(
+                cb.blocked,
+                f"Known limitation {label} should remain out-of-scope (no ad-hoc special cases): {cb}",
+            )
 
     def test_d02_embedding_path_disabled_and_falls_back_to_offline_proxy(self) -> None:
         """D-02: Broken unit-norm embedding formula is disabled; falls back to offline proxy and marks unimplemented."""

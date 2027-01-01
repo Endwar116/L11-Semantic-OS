@@ -170,6 +170,9 @@ class RunRequest:
     interface_type: str = "external"  # "external" | "internal"
     task_id: Optional[str] = None
     task_priority: Optional[str] = None  # e.g. "P0" | "P1" | "P2"
+    task_deliverable: Optional[str] = None
+    parent_task_id: Optional[str] = None
+    relation_links: List[Dict[str, Any]] = field(default_factory=list)
     risk_signals: Optional[Dict[str, Optional[bool]]] = None
     user_tier_override: Optional[str] = None
     deliverables: List[Dict[str, Any]] = field(default_factory=list)
