@@ -134,8 +134,14 @@ class TrustedProviderRegistry:
         host = (parsed.hostname or "").lower()
         if not host:
             return None, "unverified:malformed_endpoint"
+        try:
+            port = parsed.port
+        except ValueError:
+            return None, "unverified:malformed_endpoint"
         if parsed.scheme.lower() != "https":
             return host, "unverified:non_https_endpoint"
+        if port not in (None, 443):
+            return host, "unverified:non_standard_port"
         return host, None
 
     @staticmethod

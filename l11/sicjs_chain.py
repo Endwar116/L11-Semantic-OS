@@ -372,16 +372,20 @@ class SICJSChainLedger:
         for item in caller_links:
             if not isinstance(item, dict):
                 continue
-            ltype = item.get("type")
+            ltype_raw = item.get("type")
             target = item.get("target_ref")
-            if not (isinstance(ltype, str) and _TYPED_LINK_TYPE_RE.match(ltype)):
-                rejected.append(str(ltype or "<invalid_type>"))
+            if not isinstance(ltype_raw, str):
+                rejected.append(str(ltype_raw or "<invalid_type>"))
+                continue
+            ltype = ltype_raw.lower()
+            if not _TYPED_LINK_TYPE_RE.match(ltype):
+                rejected.append(ltype_raw or "<invalid_type>")
                 continue
             if not (isinstance(target, str) and target):
-                rejected.append(f"{ltype}:<empty_target>")
+                rejected.append(f"{ltype_raw}:<empty_target>")
                 continue
             if not cls._is_allowed_caller_link_type(ltype):
-                rejected.append(f"{ltype}->{target}")
+                rejected.append(f"{ltype_raw}->{target}")
                 continue
 
             orig_source = item.get("source_ref")
@@ -398,7 +402,7 @@ class SICJSChainLedger:
 
             accepted.append(
                 {
-                    "type": ltype.lower(),
+                    "type": ltype,
                     "target_ref": target,
                     "target_type": ttype,
                     "source_ref": src,

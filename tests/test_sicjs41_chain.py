@@ -509,14 +509,17 @@ class TestSICJS41Chain(unittest.TestCase):
                     "sic:accepted_by",
                     "sic:owner",
                     "sic:passed_review_of",
+                    "SIC:SUBTASK_OF",
                     "sic:references",
                     "sic:REFERENCES",
+                    "SIC:References",
+                    "Sic:Relates_To",
                 )
             ]
             res = rt.run(RunRequest(message="Allowlist check", task_id="LOS-AL-1", relation_links=links))
             pkt = res.chain_receipt["packet"]
             written_types = [lk["type"] for lk in pkt["relation"]["links"]]
-            self.assertEqual(written_types, ["sic:references"])
+            self.assertEqual(written_types, ["sic:references", "sic:relates_to"])
             self.assertEqual(pkt["relation"]["links"][0]["target_type"], "caller_asserted")
             self.assertEqual(pkt["relation"]["links"][0]["source_ref"], "caller-asserted://request")
             self.assertIn("security=rejected_caller_relation_links", pkt["state"]["current_action"])
