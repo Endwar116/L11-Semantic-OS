@@ -119,6 +119,7 @@ class BRSCPConfig:
     enable_a2a_escalation: bool = True
     default_risk_signals: Optional[Dict[str, Optional[bool]]] = None
     review_budget_tokens: int = 7000
+    use_fixed_review_budget: bool = False
     review_deadline_ms: int = 60000
     quality_threshold: float = 0.75
     coverage_threshold: float = 0.75
@@ -185,11 +186,14 @@ class BRSCPPlugin(L11Plugin):
     def _resolve_active_tier(self, ctx: RunContext) -> Tuple[Optional[str], Optional[str]]:
         """Resolve high-water active_tier across runs.
 
-        When no persistent chain_ledger is attached, high-water state cannot be
-        verified across runs, so fail-safe to L2.
+        When no persistent chain_ledger is attached, or when task_id is missing
+        or invalid under the frozen SIC-JS 4.1 pattern, high-water continuity
+        cannot be tracked, so fail-safe to L2.
         """
         if not ctx.ledger_attached:
             return "L2", "未掛載持久化帳本（chain_ledger=None）→ 高水位一律視為 L2"
+        if not ctx.task_id_valid:
+            return "L2", "task_id 缺漏或不合 SIC-JS 4.1 格式 → 無法追蹤高水位，一律視為 L2"
         highest = self._max_tier(
             ctx.persisted_high_water_tier,
             ctx.plugin_state.get("brscp_tier"),
@@ -283,7 +287,7 @@ class BRSCPPlugin(L11Plugin):
                 return code_decision
 
         # External blind reviewer (part 5 of the valve)
-        tier = ctx.plugin_state.get("brscp_tier", "L0")
+        tier = ctx.plugin_state.get("brscp_tier") or "L2"
         review_required = self.config.require_review_on_l2 and tier == "L2"
         review_enabled = self.config.enable_external_reviewer
 
@@ -461,7 +465,7 @@ class BRSCPPlugin(L11Plugin):
         # Build deterministic policy + target + evidence hashes
         policy_obj = {
             "policy_version": self.config.policy_version,
-            "tier": ctx.plugin_state.get("brscp_tier", "L0"),
+            "tier": ctx.plugin_state.get("brscp_tier") or "L2",
             "required": required,
             "enabled": enabled,
         }
@@ -491,8 +495,8 @@ class BRSCPPlugin(L11Plugin):
 
         # Token ceiling per BRSCP reviewer/02_ENGINEERING_SPEC.md §4:
         # token ceiling = min(7000, floor((answer_prompt_tokens + answer_completion_tokens) / 2))
-        use_fixed_budget = bool(req.metadata.get("use_fixed_review_budget", False))
-        if use_fixed_budget:
+        # P1-b: Controlled solely by operator BRSCPConfig, never overridable via req.metadata.
+        if self.config.use_fixed_review_budget:
             budget_tokens = self.config.review_budget_tokens
         else:
             if resp.total_tokens <= 0:

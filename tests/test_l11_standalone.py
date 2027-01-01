@@ -90,6 +90,49 @@ class TestSICKernel(unittest.TestCase):
         self.assertIsNotNone(internal.incident_id)
         self.assertEqual(internal.payload["status"], "FAILSAFE_LOCKDOWN")
 
+    def test_d01_mixed_cjk_ascii_178b_not_blocked_and_short_random_blocked(self) -> None:
+        """D-01: 178B mixed CJK/ASCII Subtask A text passes cleanly; short (<128B) random gibberish is blocked."""
+        kernel = SICKernel()
+        subtask_a = (
+            "[子任務 A｜低重力]\n"
+            "1. 將「2026-12-31 09:43 (UTC+8)」轉成標準 RFC 3339 時間字串。\n"
+            "2. 用兩句話簡要說明 Python dataclass 與一般 dict 的核心差異。"
+        )
+        self.assertEqual(len(subtask_a.encode("utf-8")), 178)
+        res_a = kernel.calculate_entropy(subtask_a)
+        cb_a = kernel.check_circuit_breaker(subtask_a)
+        self.assertFalse(cb_a.blocked, f"178B Subtask A wrongly blocked: {cb_a}")
+        self.assertEqual(res_a.safety_level, SafetyLevel.NOISE)
+        self.assertEqual(res_a.metric_name, "offline_byte_randomness_proxy")
+
+        # Short 80B random ASCII gibberish must also be blocked (old <128B branch missed it)
+        rng = random.Random(201)
+        alpha = string.ascii_letters + string.digits + "!@#$%^&*()-_=+[]{}|;:,.<>?/~"
+        short_gibberish = "".join(rng.choice(alpha) for _ in range(80))
+        cb_rand = kernel.check_circuit_breaker(short_gibberish)
+        self.assertTrue(cb_rand.blocked, f"80B random gibberish should be blocked: {cb_rand}")
+
+    def test_d02_embedding_path_disabled_and_falls_back_to_offline_proxy(self) -> None:
+        """D-02: Broken unit-norm embedding formula is disabled; falls back to offline proxy and marks unimplemented."""
+        called = {"n": 0}
+
+        def _unit_embedding(_text: str):
+            called["n"] += 1
+            return [1.0, 0.0, 0.0, 0.0]
+
+        kernel = SICKernel(SICConfig(force_offline=False), embedding_fn=_unit_embedding)
+        rng = random.Random(204)
+        alpha = string.ascii_letters + string.digits + "!@#$%^&*()-_=+[]{}|;:,.<>?/~"
+        gibberish = "".join(rng.choice(alpha) for _ in range(250))
+
+        res = kernel.calculate_entropy(gibberish, force_provider="openai")
+        self.assertEqual(called["n"], 0)
+        self.assertFalse(res.embedding_path_implemented)
+        self.assertEqual(res.entropy_provider, "offline_randomness_fallback_unimplemented")
+        self.assertIn("UNIMPLEMENTED", res.zlib_estimate.note)
+        # Random gibberish must STILL be blocked (not collapsed to 0.0 via unit L2 norm!)
+        self.assertIn(res.safety_level, (SafetyLevel.CRITICAL, SafetyLevel.FAILSAFE_LOCKDOWN))
+
 
 class TestStandaloneRuntime(unittest.TestCase):
     def test_runs_with_zero_brscp_import(self) -> None:

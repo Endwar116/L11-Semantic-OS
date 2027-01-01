@@ -124,12 +124,17 @@ class L11Runtime:
         if not req.request_id:
             req.request_id = f"l11-{uuid.uuid4().hex[:12]}"
 
+        task_id_valid = bool(
+            self.chain_ledger is not None
+            and self.chain_ledger.is_valid_task_id(req.task_id)
+        )
         ctx = RunContext(
             request=req,
             ledger_attached=self.chain_ledger is not None,
+            task_id_valid=task_id_valid,
             persisted_high_water_tier=(
                 self.chain_ledger.get_high_water_tier(req.task_id)
-                if self.chain_ledger is not None and req.task_id
+                if task_id_valid and self.chain_ledger is not None
                 else None
             ),
         )
@@ -329,6 +334,7 @@ class L11Runtime:
         if self.chain_ledger is not None:
             verifiers = list(ctx.plugin_state.get("verifier_refs") or [])
             if "approval_refs" in ctx.plugin_state:
+                ctx.plugin_state["_security_ignored_plugin_approval_refs"] = True
                 ctx.add_trace("security", "ignored_plugin_approval_refs")
             approvals = list(ctx.request.approval_refs)
             evidences = list(ctx.plugin_state.get("evidence_refs") or [])

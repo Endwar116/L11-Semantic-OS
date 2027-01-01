@@ -11,7 +11,7 @@ import copy
 import hashlib
 import os
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import sicjs41_vendor as _sicjs
 from .models import RunContext, RunStatus
@@ -64,6 +64,7 @@ class SICJSChainLedger:
         context_label: str = "l11-semantic-os",
         tz_hours: int = 8,
         require_approval_prefix: Optional[str] = "user://",
+        approval_verifier: Optional[Callable[[List[str], List[str]], bool]] = None,
     ) -> None:
         self.log_path = log_path
         self.agent_name = agent_name
@@ -72,11 +73,21 @@ class SICJSChainLedger:
         self.context_label = context_label
         self.tz_hours = tz_hours
         self.require_approval_prefix = require_approval_prefix
+        # P1-d: Without a trusted out-of-band approval_verifier callback (e.g.
+        # cryptographic or operator-boundary proof wired in Phase 4), plain
+        # strings in approval_refs/verifier_refs can NEVER certify completed or
+        # independently_verified.
+        self._approval_verifier = approval_verifier
         # Verify frozen embedded schema at construction time (fail-closed)
         _sicjs.schema_bytes()
         parent = os.path.dirname(os.path.abspath(log_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
+
+    @staticmethod
+    def is_valid_task_id(raw_id: Optional[str]) -> bool:
+        """Return True iff `raw_id` matches the frozen SIC-JS 4.1 task.id regex."""
+        return bool(raw_id and _TASK_ID_RE.match(raw_id))
 
     @property
     def schema_sha256(self) -> str:
@@ -91,7 +102,7 @@ class SICJSChainLedger:
 
     def get_high_water_tier(self, task_id: Optional[str]) -> Optional[str]:
         """Return the highest persisted BRSCP tier recorded for `task_id`, if any."""
-        if not task_id:
+        if not self.is_valid_task_id(task_id):
             return None
         highest: Optional[str] = None
         for row in self.read_entries():
@@ -127,10 +138,9 @@ class SICJSChainLedger:
     ) -> Dict[str, Any]:
         """Build a valid SIC-JS 4.1 packet for an L11 run and append it fail-closed.
 
-        Enforces A-004 (No Sole Self-Certification): `task.status` is NEVER set to
-        `"completed"` unless a non-simulated independent external verifier (different
-        from `self.identity_ref`), at least one explicit approval reference matching
-        `require_approval_prefix`, and concrete evidence references all exist.
+        Enforces A-004 (No Sole Self-Certification) and P1-d: by default
+        (`approval_verifier is None`), plain string refs can NEVER produce
+        `task.status = "completed"` or `attestation_level = "independently_verified"`.
         """
         rows = self.read_entries()
         next_round = (rows[-1]["packet"]["round"] + 1) if rows else 1
@@ -163,10 +173,17 @@ class SICJSChainLedger:
             not self.require_approval_prefix
             or any(str(a).startswith(self.require_approval_prefix) for a in approvals)
         )
-        can_complete = (
-            status == RunStatus.DELIVERED
+        # P1-d: Require an explicitly configured out-of-band approval_verifier
+        # before trusting caller-supplied approval/verifier strings.
+        externally_attested = bool(
+            self._approval_verifier is not None
             and has_independent_verifier
             and has_valid_approval
+            and self._approval_verifier(approvals, verifiers)
+        )
+        can_complete = (
+            status == RunStatus.DELIVERED
+            and externally_attested
             and bool(evidences)
         )
 
@@ -224,14 +241,17 @@ class SICJSChainLedger:
                 "verifier_refs": sorted(set(verifiers)),
                 "integrity_refs": [output_digest],
                 "verification_status": v_status,
-                "attestation_level": "independently_verified" if has_independent_verifier else "chained",
+                "attestation_level": "independently_verified" if externally_attested else "chained",
             }
 
+        ignored_plugin_approval = bool(ctx.plugin_state.get("_security_ignored_plugin_approval_refs"))
         pending: List[str] = []
         if status == RunStatus.DELIVERED and not can_complete:
-            pending.append("Awaiting external approval to mark task completed (SIC-JS 4.1 A-004)")
+            pending.append("Awaiting verified external approval to mark task completed (SIC-JS 4.1 A-004)")
         elif status != RunStatus.DELIVERED:
             pending.append(f"Resolve {status.value} before delivery")
+        if ignored_plugin_approval:
+            pending.append("Security audit: ignored_plugin_approval_refs (untrusted plugin_state injection blocked)")
 
         explicit_goal = (
             ctx.intent.explicit_vector
@@ -246,6 +266,7 @@ class SICJSChainLedger:
 
         brscp_tier = ctx.plugin_state.get("brscp_tier")
         tier_suffix = f" brscp_tier={brscp_tier}" if brscp_tier in _TIER_ORDER else ""
+        sec_suffix = " security=ignored_plugin_approval_refs" if ignored_plugin_approval else ""
 
         packet: Dict[str, Any] = {
             "sic_version": "4.1",
@@ -270,7 +291,7 @@ class SICJSChainLedger:
             },
             "state": {
                 "context": self.context_label,
-                "current_action": f"route={ctx.route.value} status={status.value} attempts={ctx.attempt}{tier_suffix}",
+                "current_action": f"route={ctx.route.value} status={status.value} attempts={ctx.attempt}{tier_suffix}{sec_suffix}",
                 "pending": pending,
                 "tone": "audit",
             },
@@ -286,6 +307,7 @@ class SICJSChainLedger:
                 "description": (
                     f"L11 run {ctx.request.request_id} finished with status={status.value} "
                     f"via route={ctx.route.value} (attempts={ctx.attempt})"
+                    + (" [security: ignored_plugin_approval_refs]" if ignored_plugin_approval else "")
                 ),
                 "trigger": "user_instruction" if next_round == 1 else "milestone",
             },

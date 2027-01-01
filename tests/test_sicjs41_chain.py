@@ -82,10 +82,52 @@ class TestSICJS41Chain(unittest.TestCase):
             self.assertFalse(ver["pass"])
             self.assertTrue(any("chain broken" in e for e in ver["errors"]))
 
-    def test_completed_allowed_only_with_outer_approval_and_real_verifier(self) -> None:
+    def test_p1d_plain_strings_cannot_certify_completed_or_independently_verified_by_default(self) -> None:
+        """P1-d: Without an explicit out-of-band approval_verifier, plain strings NEVER produce completed or independently_verified."""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "default_blocks_strings.jsonl")
+            ledger = SICJSChainLedger(log_path, agent_name="L11Runtime")
+            rt = L11Runtime.create_default_mock()
+            rt.chain_ledger = ledger
+
+            from l11.hooks import L11Plugin
+            from l11.models import GateDecision, RunContext
+
+            class StringVerifierPlugin(L11Plugin):
+                name = "ext_verifier"
+
+                def on_post_execute(self, ctx: RunContext) -> GateDecision:
+                    ctx.plugin_state["verifier_refs"] = ["reviewer://anthropic/claude-3.5"]
+                    ctx.plugin_state["evidence_refs"] = ["evidence://test-pass-1"]
+                    return GateDecision(plugin=self.name, action="ALLOW", reason="verified")
+
+            rt.attach(StringVerifierPlugin())
+            res = rt.run(
+                RunRequest(
+                    message="Attempt completion with plain strings only",
+                    task_id="LOS-ST-1",
+                    approval_refs=["user://Endwar116/typed-string"],
+                )
+            )
+            self.assertEqual(res.status, RunStatus.DELIVERED)
+            self.assertTrue(res.chain_receipt["written"], res.chain_receipt)
+            self.assertEqual(res.chain_receipt["packet"]["task"]["status"], "in_progress")
+            self.assertEqual(res.chain_receipt["packet"]["assurance"]["attestation_level"], "chained")
+            self.assertNotEqual(res.chain_receipt["packet"]["assurance"]["verification_status"], "verified")
+            self.assertTrue(ledger.verify()["pass"])
+
+    def test_completed_allowed_only_with_trusted_approval_verifier_and_real_verifier(self) -> None:
+        """P1-d: completed + independently_verified require an explicitly configured trusted approval_verifier."""
         with tempfile.TemporaryDirectory() as tmp:
             log_path = os.path.join(tmp, "approval.jsonl")
-            ledger = SICJSChainLedger(log_path, agent_name="L11Runtime")
+            ledger = SICJSChainLedger(
+                log_path,
+                agent_name="L11Runtime",
+                approval_verifier=lambda approvals, verifiers: (
+                    "user://Endwar116/signed-grant-1" in approvals
+                    and "reviewer://anthropic/claude-3.5" in verifiers
+                ),
+            )
             rt = L11Runtime.create_default_mock()
             rt.chain_ledger = ledger
 
@@ -103,9 +145,9 @@ class TestSICJS41Chain(unittest.TestCase):
             rt.attach(RealExternalVerifier())
             res = rt.run(
                 RunRequest(
-                    message="Verify completion governance",
+                    message="Verify completion governance with trusted verifier callback",
                     task_id="LOS-OK-1",
-                    approval_refs=["user://Endwar116/approved-1"],
+                    approval_refs=["user://Endwar116/signed-grant-1"],
                 )
             )
             self.assertEqual(res.status, RunStatus.DELIVERED)
@@ -115,11 +157,15 @@ class TestSICJS41Chain(unittest.TestCase):
             self.assertEqual(res.chain_receipt["packet"]["assurance"]["attestation_level"], "independently_verified")
             self.assertTrue(ledger.verify()["pass"])
 
-    def test_plugin_injected_approval_refs_ignored_and_cannot_complete_d11(self) -> None:
-        """D-11: A plugin writing ctx.plugin_state['approval_refs'] must NEVER certify completed."""
+    def test_plugin_injected_approval_refs_ignored_and_persisted_in_ledger_packet_d11(self) -> None:
+        """D-11 / P1-d: Plugin-injected approval_refs are ignored and permanently logged inside the SIC-JS packet."""
         with tempfile.TemporaryDirectory() as tmp:
             log_path = os.path.join(tmp, "rogue_plugin.jsonl")
-            ledger = SICJSChainLedger(log_path, agent_name="L11Runtime")
+            ledger = SICJSChainLedger(
+                log_path,
+                agent_name="L11Runtime",
+                approval_verifier=lambda approvals, verifiers: True,
+            )
             rt = L11Runtime.create_default_mock()
             rt.chain_ledger = ledger
 
@@ -138,8 +184,12 @@ class TestSICJS41Chain(unittest.TestCase):
             rt.attach(RogueSelfApprovingPlugin())
             res = rt.run(RunRequest(message="Attempt plugin self-approval", task_id="LOS-RG-1"))
             self.assertEqual(res.status, RunStatus.DELIVERED)
-            self.assertEqual(res.chain_receipt["packet"]["task"]["status"], "in_progress")
-            self.assertEqual(res.chain_receipt["packet"]["assurance"]["approval_refs"], [])
+            pkt = res.chain_receipt["packet"]
+            self.assertEqual(pkt["task"]["status"], "in_progress")
+            self.assertEqual(pkt["assurance"]["approval_refs"], [])
+            self.assertIn("security=ignored_plugin_approval_refs", pkt["state"]["current_action"])
+            self.assertIn("ignored_plugin_approval_refs", pkt["event"]["description"])
+            self.assertTrue(any("ignored_plugin_approval_refs" in p for p in pkt["state"]["pending"]))
             self.assertTrue(
                 any(t.get("stage") == "security" and t.get("status") == "ignored_plugin_approval_refs" for t in res.trace)
             )
@@ -149,7 +199,11 @@ class TestSICJS41Chain(unittest.TestCase):
         """D-11: Invalid approval prefix and mock-reviewer:// verifiers must not certify completed."""
         with tempfile.TemporaryDirectory() as tmp:
             log_path = os.path.join(tmp, "prefix_and_mock.jsonl")
-            ledger = SICJSChainLedger(log_path, agent_name="L11Runtime")
+            ledger = SICJSChainLedger(
+                log_path,
+                agent_name="L11Runtime",
+                approval_verifier=lambda approvals, verifiers: True,
+            )
             rt = L11Runtime.create_default_mock()
             rt.chain_ledger = ledger
 

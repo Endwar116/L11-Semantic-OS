@@ -607,6 +607,112 @@ class TestBRSCPAttachDetach(unittest.TestCase):
                 any("拒絕降級" in r for r in r2.plugin_state["brscp_tier_reasons"])
             )
 
+    def test_p1a_invalid_or_missing_task_id_locks_l2(self) -> None:
+        """P1-a: Invalid-format or missing task_id with ledger attached must lock high-water tier to L2."""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "p1a_chain.jsonl")
+            ledger = SICJSChainLedger(log_path)
+
+            def _rt() -> L11Runtime:
+                return L11Runtime(
+                    fast_provider=MockProvider(model="gpt-4o", family="openai"),
+                    chain_ledger=ledger,
+                    plugins=[
+                        BRSCPPlugin(
+                            config=BRSCPConfig(
+                                enable_prompt_protocol=True,
+                                enable_code_gates=False,
+                                enable_external_reviewer=False,
+                                require_review_on_l2=False,
+                            )
+                        )
+                    ],
+                )
+
+            # Invalid format task_id ("billing-migration") -> L2 even on ALL_FALSE
+            r_inv1 = _rt().run(RunRequest(message="step 1", task_id="billing-migration", risk_signals={**ALL_FALSE_SIGNALS, "money_or_pricing": True}))
+            r_inv2 = _rt().run(RunRequest(message="step 2", task_id="billing-migration", risk_signals=ALL_FALSE_SIGNALS))
+            self.assertEqual(r_inv1.plugin_state["brscp_tier"], "L2")
+            self.assertEqual(r_inv2.plugin_state["brscp_tier"], "L2")
+
+            # Missing task_id (None) -> L2 even on ALL_FALSE
+            r_none = _rt().run(RunRequest(message="no task id", task_id=None, risk_signals=ALL_FALSE_SIGNALS))
+            self.assertEqual(r_none.plugin_state["brscp_tier"], "L2")
+            self.assertTrue(
+                any("task_id 缺漏或不合" in r for r in r_none.plugin_state["brscp_tier_reasons"])
+            )
+
+    def test_p1b_request_metadata_cannot_override_fixed_review_budget(self) -> None:
+        """P1-b: Caller req.metadata['use_fixed_review_budget']=True must be ignored when BRSCPConfig disables it."""
+        from l11.models import ModelResponse
+        from l11.providers import BaseProvider
+
+        class _TinyAnswerProvider(BaseProvider):
+            model = "tiny-openai"
+            family = "openai"
+            is_simulated = True
+
+            def generate(self, prompt: str, **kwargs) -> ModelResponse:
+                return ModelResponse(text="Short.", model=self.model, family=self.family, prompt_tokens=16, completion_tokens=0)
+
+        def _rev_fn(prompt: str, system: str, json_mode: bool) -> str:
+            payload = json.loads(prompt)
+            return json.dumps({
+                "review_id": payload["review_id"],
+                "checks": [{"requirement_id": "R1", "verdict": "SUPPORTED", "evidence_ids": ["E1"], "reason": "Supported by E1."}],
+            })
+
+        reviewer = MockProvider(model="claude-rev", family="anthropic", responder=_rev_fn)
+        plugin = BRSCPPlugin(
+            config=BRSCPConfig(
+                enable_prompt_protocol=True,
+                enable_code_gates=False,
+                enable_external_reviewer=True,
+                require_review_on_l2=True,
+                use_fixed_review_budget=False,
+            ),
+            reviewer_provider=reviewer,
+        )
+        rt = L11Runtime(fast_provider=_TinyAnswerProvider(), plugins=[plugin])
+        res = rt.run(
+            RunRequest(
+                message="Attempt budget bypass via request metadata",
+                risk_signals={**ALL_FALSE_SIGNALS, "money_or_pricing": True},
+                requirements=[{"id": "R1", "text": "Budget check"}],
+                evidence=[{"id": "E1", "text": "Evidence"}],
+                metadata={"use_fixed_review_budget": True},
+            )
+        )
+        self.assertEqual(res.status, RunStatus.HELD)
+        self.assertEqual(res.plugin_state["brscp_external_review"]["reason"], "BUDGET_EXCEEDED")
+
+    def test_p1c_disabled_prompt_protocol_defaults_missing_tier_to_l2_and_holds(self) -> None:
+        """P1-c: When enable_prompt_protocol=False (brscp_tier absent), reviewer policy must default to L2 and HOLD."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = SICJSChainLedger(os.path.join(tmp, "p1c_chain.jsonl"))
+            plugin = BRSCPPlugin(
+                config=BRSCPConfig(
+                    enable_prompt_protocol=False,
+                    enable_code_gates=False,
+                    enable_external_reviewer=False,
+                    require_review_on_l2=True,
+                )
+            )
+            rt = L11Runtime(
+                fast_provider=MockProvider(model="gpt-4o", family="openai"),
+                chain_ledger=ledger,
+                plugins=[plugin],
+            )
+            res = rt.run(
+                RunRequest(
+                    message="Transfer money with prompt protocol disabled",
+                    task_id="LOS-PP-1",
+                    risk_signals={**ALL_FALSE_SIGNALS, "money_or_pricing": True},
+                )
+            )
+            self.assertEqual(res.status, RunStatus.HELD)
+            self.assertEqual(res.plugin_state["brscp_external_review"]["reason"], "HOLD_REQUIRED_REVIEW")
+
     def test_required_l2_review_disabled_holds_fail_closed(self) -> None:
         producer = MockProvider(model="gpt-4o", family="openai", static_response="Answer")
         plugin = BRSCPPlugin(

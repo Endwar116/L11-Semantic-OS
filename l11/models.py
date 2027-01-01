@@ -17,8 +17,10 @@ class SafetyLevel(Enum):
 
 
 class EntropyProvider(Enum):
-    """Entropy estimation provider."""
+    """Anomaly / randomness estimation provider."""
 
+    OFFLINE_RANDOMNESS = "offline_byte_randomness"
+    OFFLINE_FALLBACK_UNIMPLEMENTED = "offline_randomness_fallback_unimplemented"
     OPENAI = "openai"
     ZLIB_PRIMARY = "zlib_primary"
     ZLIB_FALLBACK = "zlib_fallback"
@@ -55,22 +57,24 @@ class EncodingCheckResult:
 
 @dataclass
 class ZlibEntropyEstimate:
-    """Statistical entropy proxy produced without external network calls."""
+    """Offline byte/character randomness estimate produced without external network calls."""
 
     compressed_size: int
     original_size: int
     compression_ratio: float
     entropy_estimate: float
-    note: str = "Statistical entropy proxy (offline-safe)"
+    note: str = "Offline byte-randomness proxy (decoupled from SIC 4D semantic entropy)"
 
 
 @dataclass
 class EntropyResult:
-    """Result from SIC Kernel entropy calculation."""
+    """Result from SIC Kernel pre-inference anomaly/randomness check."""
 
     entropy: float
     safety_level: SafetyLevel
     entropy_provider: str
+    metric_name: str = "offline_byte_randomness_proxy"
+    embedding_path_implemented: bool = False
     embedding: Optional[List[float]] = None
     semantic_density: Optional[float] = None
     zlib_estimate: Optional[ZlibEntropyEstimate] = None
@@ -194,6 +198,7 @@ class RunContext:
     plugin_state: Dict[str, Any] = field(default_factory=dict)
     trace: List[Dict[str, Any]] = field(default_factory=list)
     ledger_attached: bool = False
+    task_id_valid: bool = False
     persisted_high_water_tier: Optional[str] = None
 
     def add_trace(self, stage: str, status: str, **data: Any) -> None:
