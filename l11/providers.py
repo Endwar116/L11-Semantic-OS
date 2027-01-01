@@ -28,6 +28,7 @@ class BaseProvider(ABC):
 
     model: str
     family: str
+    is_simulated: bool = False
 
     @abstractmethod
     def generate(
@@ -280,6 +281,8 @@ class GeminiProvider(BaseProvider):
 class CallableProvider(BaseProvider):
     """Wrap any Python callable `(prompt, system, json_mode) -> str` as a provider."""
 
+    is_simulated: bool = True
+
     def __init__(
         self,
         fn: Callable[[str, str, bool], str],
@@ -315,6 +318,8 @@ class CallableProvider(BaseProvider):
 
 class MockProvider(BaseProvider):
     """Deterministic offline provider for unit tests, demos, and replay."""
+
+    is_simulated: bool = True
 
     def __init__(
         self,

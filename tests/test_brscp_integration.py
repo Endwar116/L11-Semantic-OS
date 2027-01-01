@@ -66,10 +66,11 @@ class TestBRSCPAttachDetach(unittest.TestCase):
 
         # 2. Attach BRSCP plugin -> Dual-axis routing:
         #    low density (FAST path) + money_or_pricing=True -> L2 protocol appended at prompt end!
+        #    (code_gates=False here purely to isolate prompt-protocol attach/detach; D-09 tests code_gates fail-closed separately)
         plugin = BRSCPPlugin(
             config=BRSCPConfig(
                 enable_prompt_protocol=True,
-                enable_code_gates=True,
+                enable_code_gates=False,
                 enable_external_reviewer=False,
                 require_review_on_l2=False,
             )
@@ -280,13 +281,15 @@ class TestBRSCPAttachDetach(unittest.TestCase):
             self.assertEqual(res.attempts, 2)
             self.assertEqual(res.plugin_state["brscp_tier"], "L2")
             self.assertEqual(res.plugin_state["brscp_external_review"]["decision"], "PASS_CONTENT_REVIEW")
-            self.assertIn("reviewer://anthropic/claude-3.5-sonnet", res.plugin_state["verifier_refs"])
+            # Simulated reviewer MUST be tagged mock-reviewer:// (D-11)
+            self.assertIn("mock-reviewer://anthropic/claude-3.5-sonnet", res.plugin_state["verifier_refs"])
 
-            # Chain recorded external verifier (still in_progress because no human approval_ref yet)
+            # Chain recorded simulated verifier (still in_progress & chained, not independently_verified)
             self.assertTrue(res.chain_receipt["written"])
             self.assertEqual(res.chain_receipt["packet"]["task"]["status"], "in_progress")
+            self.assertEqual(res.chain_receipt["packet"]["assurance"]["attestation_level"], "chained")
             self.assertIn(
-                "reviewer://anthropic/claude-3.5-sonnet",
+                "mock-reviewer://anthropic/claude-3.5-sonnet",
                 res.chain_receipt["packet"]["assurance"]["verifier_refs"],
             )
             self.assertTrue(ledger.verify()["pass"])
@@ -316,6 +319,293 @@ class TestBRSCPAttachDetach(unittest.TestCase):
         self.assertEqual(res.plugin_state["brscp_external_review"]["reason"], "MODEL_IDENTITY_UNVERIFIED")
         self.assertEqual(len(same_family_reviewer.calls), 0)
         self.assertEqual(res.escalation_payload["state"], "input-required")
+
+    def test_council_member_same_family_as_reviewer_rejected_d06(self) -> None:
+        """D-06: Reviewer sharing family with ANY council member must fail closed."""
+        from l11 import CouncilMember, DEFAULT_ROLE_PROMPTS, MultiModelCouncil
+
+        council = MultiModelCouncil(
+            members=[
+                CouncilMember("structure", DEFAULT_ROLE_PROMPTS["structure"], MockProvider(model="gpt-5", family="openai")),
+                CouncilMember("narrative", DEFAULT_ROLE_PROMPTS["narrative"], MockProvider(model="claude-4", family="anthropic")),
+                CouncilMember("information", DEFAULT_ROLE_PROMPTS["information"], MockProvider(model="gemini-2.5", family="google")),
+            ],
+            convergence_provider=MockProvider(model="gpt-5-conv", family="openai"),
+        )
+        # Reviewer is anthropic — differs from convergence (openai) but matches member narrative (anthropic)!
+        anthropic_reviewer = MockProvider(model="claude-4-rev", family="anthropic", static_response="{}")
+        plugin = BRSCPPlugin(
+            config=BRSCPConfig(
+                enable_prompt_protocol=True,
+                enable_code_gates=False,
+                enable_external_reviewer=True,
+                require_review_on_l2=True,
+            ),
+            reviewer_provider=anthropic_reviewer,
+        )
+        rt = L11Runtime(council=council, plugins=[plugin], config=L11Config(density_threshold=0.1))
+        res = rt.run(
+            RunRequest(
+                message="Design enterprise billing database irreversible migration governance strategy",
+                risk_signals={**ALL_FALSE_SIGNALS, "irreversible_action": True},
+                requirements=[{"id": "R1", "text": "Safe migration"}],
+                evidence=[{"id": "E1", "text": "Dry run passed"}],
+            )
+        )
+        self.assertEqual(res.route, RouteMode.COUNCIL)
+        self.assertEqual(res.status, RunStatus.HELD)
+        self.assertEqual(res.plugin_state["brscp_external_review"]["reason"], "MODEL_IDENTITY_UNVERIFIED")
+        self.assertEqual(len(anthropic_reviewer.calls), 0)
+
+    def test_review_budget_ceiling_default_proportional_and_zero_tokens_d07(self) -> None:
+        """D-07: use_fixed_review_budget defaults to False; enforce floor(answer_tokens/2) and reject 0-token usage."""
+        from l11.models import ModelResponse
+        from l11.providers import BaseProvider
+
+        class _TinyAnswerProvider(BaseProvider):
+            model = "tiny-openai"
+            family = "openai"
+            is_simulated = True
+
+            def __init__(self, tokens: int) -> None:
+                self._tokens = tokens
+
+            def generate(self, prompt: str, **kwargs) -> ModelResponse:
+                return ModelResponse(
+                    text="Short answer.",
+                    model=self.model,
+                    family=self.family,
+                    prompt_tokens=self._tokens,
+                    completion_tokens=0,
+                )
+
+        def _verbose_reviewer(prompt: str, system: str, json_mode: bool) -> str:
+            payload = json.loads(prompt)
+            return json.dumps(
+                {
+                    "review_id": payload["review_id"],
+                    "checks": [
+                        {
+                            "requirement_id": "R1",
+                            "verdict": "SUPPORTED",
+                            "evidence_ids": ["E1"],
+                            "reason": "Evidence E1 supports R1 with detailed explanation.",
+                        }
+                    ],
+                }
+            )
+
+        reviewer = MockProvider(model="claude-rev", family="anthropic", responder=_verbose_reviewer)
+        plugin = BRSCPPlugin(
+            config=BRSCPConfig(
+                enable_prompt_protocol=True,
+                enable_code_gates=False,
+                enable_external_reviewer=True,
+                require_review_on_l2=True,
+            ),
+            reviewer_provider=reviewer,
+        )
+
+        # Case A: answer has 20 tokens -> ceiling = 10 -> reviewer uses far more -> BUDGET_EXCEEDED
+        rt_short = L11Runtime(fast_provider=_TinyAnswerProvider(tokens=20), plugins=[plugin])
+        res_short = rt_short.run(
+            RunRequest(
+                message="Check budget ceiling",
+                risk_signals={**ALL_FALSE_SIGNALS, "money_or_pricing": True},
+                requirements=[{"id": "R1", "text": "Budget check"}],
+                evidence=[{"id": "E1", "text": "Evidence present"}],
+            )
+        )
+        self.assertEqual(res_short.status, RunStatus.HELD)
+        self.assertEqual(res_short.plugin_state["brscp_external_review"]["reason"], "BUDGET_EXCEEDED")
+
+        # Case B: answer has 0 tokens (missing usage) -> USAGE_OR_TIME_UNKNOWN without calling reviewer
+        calls_before = len(reviewer.calls)
+        rt_zero = L11Runtime(fast_provider=_TinyAnswerProvider(tokens=0), plugins=[plugin])
+        res_zero = rt_zero.run(
+            RunRequest(
+                message="Check zero token usage",
+                risk_signals={**ALL_FALSE_SIGNALS, "money_or_pricing": True},
+                requirements=[{"id": "R1", "text": "Budget check"}],
+                evidence=[{"id": "E1", "text": "Evidence present"}],
+            )
+        )
+        self.assertEqual(res_zero.status, RunStatus.HELD)
+        self.assertEqual(res_zero.plugin_state["brscp_external_review"]["reason"], "USAGE_OR_TIME_UNKNOWN")
+        self.assertEqual(len(reviewer.calls), calls_before)
+
+    def test_missing_self_judge_fails_closed_no_auto_pass_d08(self) -> None:
+        """D-08: _default_evidence_judge is removed; missing self_judge must HOLD fail-closed."""
+        plugin = BRSCPPlugin(
+            config=BRSCPConfig(
+                enable_prompt_protocol=True,
+                enable_code_gates=True,
+                enable_external_reviewer=False,
+                require_review_on_l2=False,
+            ),
+            self_judge=None,
+        )
+        self.assertFalse(hasattr(plugin, "_default_evidence_judge"))
+        rt = L11Runtime(fast_provider=MockProvider(model="gpt-4o", family="openai"), plugins=[plugin])
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tf:
+            tf.write(b"artifact")
+            deliv_path = tf.name
+        try:
+            res = rt.run(
+                RunRequest(
+                    message="Deploy billing script",
+                    risk_signals={**ALL_FALSE_SIGNALS, "money_or_pricing": True},
+                    deliverables=[
+                        {
+                            "id": "D1",
+                            "description": "script",
+                            "validator_type": "file_exists",
+                            "validator_args": {"path": deliv_path},
+                        }
+                    ],
+                )
+            )
+            self.assertEqual(res.status, RunStatus.HELD)
+            self.assertEqual(res.plugin_state["brscp_code_gates"]["failed_gate"], "G4G5")
+            self.assertEqual(res.plugin_state["brscp_code_gates"]["reason"], "MISSING_SELF_JUDGE")
+        finally:
+            os.unlink(deliv_path)
+
+    def test_l2_and_artifact_l1_empty_deliverables_fail_closed_while_l0_bypasses_d09(self) -> None:
+        """D-09: L2 and artifact-bearing L1 without deliverables MUST HOLD; L0 with ledger may bypass."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = SICJSChainLedger(os.path.join(tmp, "d09_chain.jsonl"))
+            plugin = BRSCPPlugin(
+                config=BRSCPConfig(
+                    enable_prompt_protocol=True,
+                    enable_code_gates=True,
+                    enable_external_reviewer=False,
+                    require_review_on_l2=False,
+                ),
+            )
+            rt = L11Runtime(
+                fast_provider=MockProvider(model="gpt-4o", family="openai"),
+                chain_ledger=ledger,
+                plugins=[plugin],
+            )
+
+            # L0 pure Q&A -> explicit bypass allowed
+            res_l0 = rt.run(
+                RunRequest(
+                    message="Convert timestamp to RFC 3339",
+                    task_id="LOS-QA-1",
+                    risk_signals=ALL_FALSE_SIGNALS,
+                )
+            )
+            self.assertEqual(res_l0.status, RunStatus.DELIVERED)
+            self.assertEqual(res_l0.plugin_state["brscp_tier"], "L0")
+            self.assertEqual(res_l0.plugin_state["brscp_code_gates"]["status"], "BYPASS_L0_NO_ARTIFACT")
+
+            # L1 with writes_files=True and no deliverables -> HOLD fail-closed
+            res_l1 = rt.run(
+                RunRequest(
+                    message="Write config file",
+                    task_id="LOS-WR-1",
+                    risk_signals={**ALL_FALSE_SIGNALS, "writes_files": True},
+                )
+            )
+            self.assertEqual(res_l1.status, RunStatus.HELD)
+            self.assertEqual(res_l1.plugin_state["brscp_tier"], "L1")
+            self.assertEqual(res_l1.plugin_state["brscp_code_gates"]["status"], "BLOCKED_MISSING_GOVERNANCE_INPUTS")
+
+            # L2 with no deliverables -> HOLD fail-closed
+            res_l2 = rt.run(
+                RunRequest(
+                    message="Execute billing cutover",
+                    task_id="LOS-BG-1",
+                    risk_signals={**ALL_FALSE_SIGNALS, "money_or_pricing": True},
+                )
+            )
+            self.assertEqual(res_l2.status, RunStatus.HELD)
+            self.assertEqual(res_l2.plugin_state["brscp_tier"], "L2")
+            self.assertEqual(res_l2.plugin_state["brscp_code_gates"]["status"], "BLOCKED_MISSING_GOVERNANCE_INPUTS")
+
+    def test_high_water_tier_persists_across_runs_and_no_ledger_defaults_l2_d10(self) -> None:
+        """D-10: High-water tier persists across run() via ledger; without ledger it always defaults to L2."""
+        # Part A: Without chain_ledger -> ALL_FALSE signals still lock to L2!
+        plugin_no_ledger = BRSCPPlugin(
+            config=BRSCPConfig(
+                enable_prompt_protocol=True,
+                enable_code_gates=False,
+                enable_external_reviewer=False,
+                require_review_on_l2=False,
+            )
+        )
+        rt_no_ledger = L11Runtime(
+            fast_provider=MockProvider(model="gpt-4o", family="openai"),
+            chain_ledger=None,
+            plugins=[plugin_no_ledger],
+        )
+        res_no_ledger = rt_no_ledger.run(
+            RunRequest(
+                message="Simple question without ledger",
+                task_id="LOS-NL-1",
+                risk_signals=ALL_FALSE_SIGNALS,
+            )
+        )
+        self.assertEqual(res_no_ledger.plugin_state["brscp_tier"], "L2")
+        self.assertTrue(
+            any("chain_ledger=None" in r for r in res_no_ledger.plugin_state["brscp_tier_reasons"])
+        )
+
+        # Part B: With chain_ledger -> Run 1 at L2, Run 2 (same task_id, fresh runtime/plugin, ALL_FALSE) MUST stay L2!
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "highwater_chain.jsonl")
+
+            rt1 = L11Runtime(
+                fast_provider=MockProvider(model="gpt-4o", family="openai"),
+                chain_ledger=SICJSChainLedger(log_path),
+                plugins=[
+                    BRSCPPlugin(
+                        config=BRSCPConfig(
+                            enable_prompt_protocol=True,
+                            enable_code_gates=False,
+                            enable_external_reviewer=False,
+                            require_review_on_l2=False,
+                        )
+                    )
+                ],
+            )
+            r1 = rt1.run(
+                RunRequest(
+                    message="Billing transfer step 1",
+                    task_id="LOS-HW-1",
+                    risk_signals={**ALL_FALSE_SIGNALS, "money_or_pricing": True},
+                )
+            )
+            self.assertEqual(r1.plugin_state["brscp_tier"], "L2")
+
+            # Fresh runtime + fresh plugin reading same ledger file
+            rt2 = L11Runtime(
+                fast_provider=MockProvider(model="gpt-4o", family="openai"),
+                chain_ledger=SICJSChainLedger(log_path),
+                plugins=[
+                    BRSCPPlugin(
+                        config=BRSCPConfig(
+                            enable_prompt_protocol=True,
+                            enable_code_gates=False,
+                            enable_external_reviewer=False,
+                            require_review_on_l2=False,
+                        )
+                    )
+                ],
+            )
+            r2 = rt2.run(
+                RunRequest(
+                    message="Follow-up claiming no risk",
+                    task_id="LOS-HW-1",
+                    risk_signals=ALL_FALSE_SIGNALS,
+                )
+            )
+            self.assertEqual(r2.plugin_state["brscp_tier"], "L2")
+            self.assertTrue(
+                any("拒絕降級" in r for r in r2.plugin_state["brscp_tier_reasons"])
+            )
 
     def test_required_l2_review_disabled_holds_fail_closed(self) -> None:
         producer = MockProvider(model="gpt-4o", family="openai", static_response="Answer")

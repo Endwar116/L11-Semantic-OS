@@ -124,7 +124,15 @@ class L11Runtime:
         if not req.request_id:
             req.request_id = f"l11-{uuid.uuid4().hex[:12]}"
 
-        ctx = RunContext(request=req)
+        ctx = RunContext(
+            request=req,
+            ledger_attached=self.chain_ledger is not None,
+            persisted_high_water_tier=(
+                self.chain_ledger.get_high_water_tier(req.task_id)
+                if self.chain_ledger is not None and req.task_id
+                else None
+            ),
+        )
 
         # Stage 1: Pre-Entropy Encoding Gate + SIC Kernel Circuit Breaker
         ctx.encoding = check_encoding(req.message)
@@ -320,7 +328,9 @@ class L11Runtime:
         chain_receipt = None
         if self.chain_ledger is not None:
             verifiers = list(ctx.plugin_state.get("verifier_refs") or [])
-            approvals = list(ctx.plugin_state.get("approval_refs") or [])
+            if "approval_refs" in ctx.plugin_state:
+                ctx.add_trace("security", "ignored_plugin_approval_refs")
+            approvals = list(ctx.request.approval_refs)
             evidences = list(ctx.plugin_state.get("evidence_refs") or [])
             chain_receipt = self.chain_ledger.record_run(
                 ctx,

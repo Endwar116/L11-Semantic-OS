@@ -173,6 +173,29 @@ class BRSCPPlugin(L11Plugin):
 
     # ── Hook 1: Pre-Route Risk Tiering (Dual-Axis with L11 Density) ──────────
 
+    @staticmethod
+    def _max_tier(*tiers: Optional[str]) -> Optional[str]:
+        order = {"L0": 0, "L1": 1, "L2": 2}
+        best: Optional[str] = None
+        for t in tiers:
+            if t in order and (best is None or order[t] > order[best]):
+                best = t
+        return best
+
+    def _resolve_active_tier(self, ctx: RunContext) -> Tuple[Optional[str], Optional[str]]:
+        """Resolve high-water active_tier across runs.
+
+        When no persistent chain_ledger is attached, high-water state cannot be
+        verified across runs, so fail-safe to L2.
+        """
+        if not ctx.ledger_attached:
+            return "L2", "未掛載持久化帳本（chain_ledger=None）→ 高水位一律視為 L2"
+        highest = self._max_tier(
+            ctx.persisted_high_water_tier,
+            ctx.plugin_state.get("brscp_tier"),
+        )
+        return highest, None
+
     def on_pre_route(self, ctx: RunContext) -> Optional[GateDecision]:
         if not self.config.enable_prompt_protocol:
             return None
@@ -188,13 +211,15 @@ class BRSCPPlugin(L11Plugin):
                 else {}
             )
         )
-        active_tier = ctx.plugin_state.get("brscp_tier")
+        active_tier, lock_note = self._resolve_active_tier(ctx)
         tier, reasons = self._v07.select_tier(
             signals=signals,
             task_priority=ctx.request.task_priority,
             user_override=ctx.request.user_tier_override,
             active_tier=active_tier,
         )
+        if lock_note and lock_note not in reasons:
+            reasons.append(lock_note)
         ctx.plugin_state["brscp_tier"] = tier
         ctx.plugin_state["brscp_tier_reasons"] = reasons
         return GateDecision(
@@ -211,7 +236,7 @@ class BRSCPPlugin(L11Plugin):
             return prompt
 
         # Re-evaluate tier on revision attempts (turn_ge_2 / prev_verdict_continue)
-        # while enforcing no-downgrade via active_tier.
+        # while enforcing no-downgrade via persistent high-water active_tier.
         signals = (
             dict(ctx.request.risk_signals)
             if ctx.request.risk_signals is not None
@@ -225,7 +250,7 @@ class BRSCPPlugin(L11Plugin):
             signals["turn_ge_2"] = True
             signals["prev_verdict_continue"] = True
 
-        active_tier = ctx.plugin_state.get("brscp_tier")
+        active_tier, lock_note = self._resolve_active_tier(ctx)
         assembled, tier, reasons = self._v07.build_prompt(
             prompt,
             signals=signals,
@@ -233,6 +258,8 @@ class BRSCPPlugin(L11Plugin):
             user_override=ctx.request.user_tier_override,
             active_tier=active_tier,
         )
+        if lock_note and lock_note not in reasons:
+            reasons.append(lock_note)
         ctx.plugin_state["brscp_tier"] = tier
         ctx.plugin_state["brscp_tier_reasons"] = reasons
         return assembled
@@ -279,7 +306,21 @@ class BRSCPPlugin(L11Plugin):
         resp = ctx.response
         assert resp is not None
 
-        # Only run full BRSCPVerifier when governance inputs / deliverables / self_judge exist
+        tier = ctx.plugin_state.get("brscp_tier") or "L2"
+        signals = (
+            dict(req.risk_signals)
+            if req.risk_signals is not None
+            else (
+                dict(self.config.default_risk_signals)
+                if self.config.default_risk_signals is not None
+                else {}
+            )
+        )
+        requires_code_gates = (tier == "L2") or (
+            tier == "L1"
+            and bool(signals.get("writes_files") or signals.get("has_verifiable_artifact"))
+        )
+
         has_inputs = bool(
             req.deliverables
             or req.evidence_bundle is not None
@@ -287,13 +328,46 @@ class BRSCPPlugin(L11Plugin):
             or req.metadata.get("judge_io") is not None
             or req.metadata.get("task_spec_intent") is not None
         )
-        if not has_inputs:
-            ctx.plugin_state["brscp_code_gates"] = {"status": "SKIPPED_NO_GOVERNANCE_INPUTS"}
+        if not has_inputs or (requires_code_gates and not req.deliverables):
+            if requires_code_gates:
+                ctx.plugin_state["brscp_code_gates"] = {
+                    "status": "BLOCKED_MISSING_GOVERNANCE_INPUTS",
+                    "action": "HOLD",
+                    "failed_gate": "G3",
+                    "tier": tier,
+                    "reason": f"Code gates required for {tier} without deliverables/governance inputs",
+                }
+                return GateDecision(
+                    plugin=f"{self.name}:code_gates",
+                    action="HOLD",
+                    reason=f"G3: Code gates required for {tier} but deliverables/governance inputs are missing",
+                    details=ctx.plugin_state["brscp_code_gates"],
+                )
+            ctx.plugin_state["brscp_code_gates"] = {
+                "status": "BYPASS_L0_NO_ARTIFACT",
+                "tier": tier,
+                "bypassed": True,
+            }
             return GateDecision(
                 plugin=f"{self.name}:code_gates",
                 action="ALLOW",
-                reason="Code gates skipped (no deliverables/evidence_bundle/self_judge supplied)",
-                details={"skipped": True},
+                reason=f"Code gates bypassed ({tier}, no artifact/deliverables required)",
+                details={"skipped": True, "bypassed": True, "tier": tier},
+            )
+
+        if self._self_judge is None:
+            ctx.plugin_state["brscp_code_gates"] = {
+                "status": "BLOCKED_MISSING_SELF_JUDGE",
+                "action": "HOLD",
+                "failed_gate": "G4G5",
+                "tier": tier,
+                "reason": "MISSING_SELF_JUDGE",
+            }
+            return GateDecision(
+                plugin=f"{self.name}:code_gates",
+                action="HOLD",
+                reason="G4G5: self_judge is required for code gates (auto-pass default removed)",
+                details=ctx.plugin_state["brscp_code_gates"],
             )
 
         delivs = [
@@ -316,11 +390,9 @@ class BRSCPPlugin(L11Plugin):
             deliverables=delivs,
         )
 
-        # Default deterministic self_judge if caller provided deliverables/bundle only
-        judge_fn = self._self_judge or self._default_evidence_judge(resp.text)
         verifier = self._v04.BRSCPVerifier(
             task_spec=task_spec,
-            self_judge=judge_fn,
+            self_judge=self._self_judge,
             quality_threshold=self.config.quality_threshold,
             coverage_threshold=self.config.coverage_threshold,
             raw_user_request=req.message,
@@ -365,28 +437,6 @@ class BRSCPPlugin(L11Plugin):
             details=ctx.plugin_state["brscp_code_gates"],
         )
 
-    def _default_evidence_judge(self, answer_text: str) -> Callable[[list, str], dict]:
-        snippet = answer_text.strip()[:120]
-
-        def _judge(conversation: list, intent: str) -> dict:
-            return {
-                "flaws_found": [
-                    "automated structural check only",
-                    "no external runtime verification",
-                    "edge-case coverage unverified",
-                ],
-                "requirements_cited": [
-                    {"requirement": intent[:80], "evidence_quote": snippet}
-                ],
-                "uncited_requirements": [],
-                "quality_score": 0.85,
-                "coverage_score": 1.0,
-                "honest_ready": True,
-                "tokens_used": 0,
-            }
-
-        return _judge
-
     def _run_external_reviewer(
         self,
         ctx: RunContext,
@@ -419,15 +469,40 @@ class BRSCPPlugin(L11Plugin):
         evidence_sha256 = _sha256_json(evidence)
         policy_sha256 = _sha256_json(policy_obj)
 
-        # Token ceiling per 02_ENGINEERING_SPEC.md §4
-        answer_tokens = max(resp.total_tokens, 2)
-        computed_ceiling = max(1, min(self.config.review_budget_tokens, max(answer_tokens // 2, 1)))
-        # Allow caller-configured budget when mock responses are very short
-        budget_tokens = (
-            self.config.review_budget_tokens
-            if req.metadata.get("use_fixed_review_budget", True)
-            else computed_ceiling
-        )
+        # Policy disabled path -> delegate directly to contract.evaluate()
+        if not enabled:
+            disabled_ctx = {
+                "enabled": False,
+                "required": required,
+                "request_id": req.request_id,
+                "attempt_id": attempt_id,
+                "review_id": review_id,
+                "target_sha256": target_sha256,
+                "evidence_sha256": evidence_sha256,
+                "policy_sha256": policy_sha256,
+                "delivery_nonce": delivery_nonce,
+                "requirement_ids": [r["id"] for r in requirements if isinstance(r, dict) and "id" in r],
+                "evidence_ids": [e["id"] for e in evidence if isinstance(e, dict) and "id" in e],
+                "budget_tokens": self.config.review_budget_tokens,
+                "deadline_ms": self.config.review_deadline_ms,
+            }
+            eval_res = self._contract.evaluate(disabled_ctx, None, self.nonce_store.snapshot())
+            return self._map_review_decision(ctx, eval_res, disabled_ctx)
+
+        # Token ceiling per BRSCP reviewer/02_ENGINEERING_SPEC.md §4:
+        # token ceiling = min(7000, floor((answer_prompt_tokens + answer_completion_tokens) / 2))
+        use_fixed_budget = bool(req.metadata.get("use_fixed_review_budget", False))
+        if use_fixed_budget:
+            budget_tokens = self.config.review_budget_tokens
+        else:
+            if resp.total_tokens <= 0:
+                eval_res = {"decision": "HOLD_FOR_EVIDENCE", "reason": "USAGE_OR_TIME_UNKNOWN"}
+                return self._map_review_decision(ctx, eval_res, {"review_id": review_id})
+            computed_ceiling = min(self.config.review_budget_tokens, resp.total_tokens // 2)
+            if computed_ceiling <= 0:
+                eval_res = {"decision": "HOLD_FOR_EVIDENCE", "reason": "BUDGET_EXCEEDED"}
+                return self._map_review_decision(ctx, eval_res, {"review_id": review_id})
+            budget_tokens = computed_ceiling
 
         review_context = {
             "enabled": enabled,
@@ -444,11 +519,6 @@ class BRSCPPlugin(L11Plugin):
             "budget_tokens": budget_tokens,
             "deadline_ms": self.config.review_deadline_ms,
         }
-
-        # Policy disabled path -> delegate directly to contract.evaluate()
-        if not enabled:
-            eval_res = self._contract.evaluate(review_context, None, self.nonce_store.snapshot())
-            return self._map_review_decision(ctx, eval_res, review_context)
 
         # Missing evidence or invalid projection -> fail-closed via contract
         raw_item = {
@@ -469,7 +539,7 @@ class BRSCPPlugin(L11Plugin):
             for k in self._contract.BINDINGS
         }
 
-        # Verify reviewer provider exists & is from a DIFFERENT model family
+        # Verify reviewer provider exists & is from a DIFFERENT model family than ALL producers
         if self.reviewer_provider is None:
             envelope.update(status="SOURCE_UNAVAILABLE", usage_tokens=0, elapsed_ms=0, model_review=None)
             eval_res = self._contract.evaluate(review_context, envelope, self.nonce_store.snapshot())
@@ -482,7 +552,8 @@ class BRSCPPlugin(L11Plugin):
         if (
             not self.reviewer_provider.family
             or not resp.family
-            or self.reviewer_provider.family == resp.family
+            or any(not fam for fam in producer_families)
+            or self.reviewer_provider.family in producer_families
         ):
             envelope.update(status="MODEL_IDENTITY_UNVERIFIED", usage_tokens=0, elapsed_ms=0, model_review=None)
             eval_res = self._contract.evaluate(review_context, envelope, self.nonce_store.snapshot())
@@ -521,7 +592,9 @@ class BRSCPPlugin(L11Plugin):
             if not self.nonce_store.consume_if_unused(delivery_nonce):
                 eval_res = {"decision": "HOLD_FOR_EVIDENCE", "reason": "REPLAY"}
             else:
-                verifier_ref = f"reviewer://{self.reviewer_provider.family}/{self.reviewer_provider.model}"
+                is_sim = bool(getattr(self.reviewer_provider, "is_simulated", False))
+                scheme = "mock-reviewer" if is_sim else "reviewer"
+                verifier_ref = f"{scheme}://{self.reviewer_provider.family}/{self.reviewer_provider.model}"
                 verifiers = list(ctx.plugin_state.get("verifier_refs") or [])
                 if verifier_ref not in verifiers:
                     verifiers.append(verifier_ref)

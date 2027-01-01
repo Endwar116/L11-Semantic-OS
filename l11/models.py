@@ -172,6 +172,7 @@ class RunRequest:
     requirements: List[Dict[str, str]] = field(default_factory=list)
     evidence: List[Dict[str, str]] = field(default_factory=list)
     evidence_bundle: Optional[Dict[str, Any]] = None
+    approval_refs: List[str] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -192,6 +193,8 @@ class RunContext:
     gate_decisions: List[GateDecision] = field(default_factory=list)
     plugin_state: Dict[str, Any] = field(default_factory=dict)
     trace: List[Dict[str, Any]] = field(default_factory=list)
+    ledger_attached: bool = False
+    persisted_high_water_tier: Optional[str] = None
 
     def add_trace(self, stage: str, status: str, **data: Any) -> None:
         entry = {"stage": stage, "attempt": self.attempt, "status": status}

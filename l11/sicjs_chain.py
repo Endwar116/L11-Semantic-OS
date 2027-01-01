@@ -18,6 +18,18 @@ from .models import RunContext, RunStatus
 
 _TASK_ID_RE = re.compile(r"^(?:[A-Z]+-)?[A-Z]{1,2}-[1-9][0-9]{0,2}$")
 _EXT_ID_RE = re.compile(r"^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+/[a-z][a-z0-9-]*$")
+_TIER_ORDER = {"L0": 0, "L1": 1, "L2": 2}
+_TIER_RE = re.compile(r"\bbrscp_tier=(L[012])\b")
+_SIMULATED_VERIFIER_PREFIXES = ("mock://", "mock-reviewer://", "sim://", "simulated://")
+
+
+def _is_simulated_verifier(ref: str) -> bool:
+    low = str(ref).strip().lower()
+    return (
+        low.startswith(_SIMULATED_VERIFIER_PREFIXES)
+        or low.startswith("mock")
+        or "/mock" in low
+    )
 
 
 def _normalize_task_id(raw_id: Optional[str], fallback_seq: int) -> str:
@@ -51,7 +63,7 @@ class SICJSChainLedger:
         identity_ref: Optional[str] = None,
         context_label: str = "l11-semantic-os",
         tz_hours: int = 8,
-        require_approval_prefix: Optional[str] = None,
+        require_approval_prefix: Optional[str] = "user://",
     ) -> None:
         self.log_path = log_path
         self.agent_name = agent_name
@@ -77,6 +89,27 @@ class SICJSChainLedger:
     def read_entries(self) -> List[Dict[str, Any]]:
         return _sicjs.read_log(self.log_path)
 
+    def get_high_water_tier(self, task_id: Optional[str]) -> Optional[str]:
+        """Return the highest persisted BRSCP tier recorded for `task_id`, if any."""
+        if not task_id:
+            return None
+        highest: Optional[str] = None
+        for row in self.read_entries():
+            pkt = row.get("packet")
+            if not isinstance(pkt, dict):
+                continue
+            task = pkt.get("task")
+            if not isinstance(task, dict) or task.get("id") != task_id:
+                continue
+            state = pkt.get("state")
+            action_text = state.get("current_action", "") if isinstance(state, dict) else ""
+            match = _TIER_RE.search(str(action_text))
+            if match:
+                tier = match.group(1)
+                if highest is None or _TIER_ORDER[tier] > _TIER_ORDER[highest]:
+                    highest = tier
+        return highest
+
     def verify(self) -> Dict[str, Any]:
         """Verify frozen schema hash, envelope hash chain, packet schema, and history."""
         return _sicjs.verify_log(self.log_path)
@@ -95,8 +128,9 @@ class SICJSChainLedger:
         """Build a valid SIC-JS 4.1 packet for an L11 run and append it fail-closed.
 
         Enforces A-004 (No Sole Self-Certification): `task.status` is NEVER set to
-        `"completed"` unless both an independent external verifier (different from
-        `self.identity_ref`) and at least one explicit approval reference exist.
+        `"completed"` unless a non-simulated independent external verifier (different
+        from `self.identity_ref`), at least one explicit approval reference matching
+        `require_approval_prefix`, and concrete evidence references all exist.
         """
         rows = self.read_entries()
         next_round = (rows[-1]["packet"]["round"] + 1) if rows else 1
@@ -121,11 +155,18 @@ class SICJSChainLedger:
         evidences = list(evidence_refs or [])
 
         output_digest = "sha256:" + hashlib.sha256(output_text.encode("utf-8")).hexdigest()
-        has_independent_verifier = any(v != self.identity_ref for v in verifiers)
+        has_independent_verifier = any(
+            v != self.identity_ref and not _is_simulated_verifier(v)
+            for v in verifiers
+        )
+        has_valid_approval = bool(approvals) and (
+            not self.require_approval_prefix
+            or any(str(a).startswith(self.require_approval_prefix) for a in approvals)
+        )
         can_complete = (
             status == RunStatus.DELIVERED
             and has_independent_verifier
-            and bool(approvals)
+            and has_valid_approval
             and bool(evidences)
         )
 
@@ -203,6 +244,9 @@ class SICJSChainLedger:
             else self.model_name
         )
 
+        brscp_tier = ctx.plugin_state.get("brscp_tier")
+        tier_suffix = f" brscp_tier={brscp_tier}" if brscp_tier in _TIER_ORDER else ""
+
         packet: Dict[str, Any] = {
             "sic_version": "4.1",
             "governance": copy.deepcopy(_sicjs.GOVERNANCE),
@@ -226,7 +270,7 @@ class SICJSChainLedger:
             },
             "state": {
                 "context": self.context_label,
-                "current_action": f"route={ctx.route.value} status={status.value} attempts={ctx.attempt}",
+                "current_action": f"route={ctx.route.value} status={status.value} attempts={ctx.attempt}{tier_suffix}",
                 "pending": pending,
                 "tone": "audit",
             },
