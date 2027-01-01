@@ -221,23 +221,36 @@ _AMBIGUOUS_OR_SENSITIVE_PATTERNS: Tuple[re.Pattern[str], ...] = (
 # forms (ZERO open `.+` imperative wildcards):
 #   1. Pure numeric arithmetic (`2 + 2`, `15% of 240`, `17 乘以 23 是多少？`)
 #   2. Pure numeric unit conversion (`100 Celsius to Fahrenheit`, `5 公里等於幾英里`)
-#   3. Pure quoted-literal (`<Q>`) or literal-timestamp transformation (closed lang/format/length target)
-#   4. Strictly `?`/`？`-terminated bounded conceptual question (no unpunctuated second clause, no action prepositions)
+#   3. Pure quoted-literal (`<Q_TERM>`/`<Q_TEXT>`) or literal-timestamp transformation (closed lang/format/length target)
+#   4. Strictly `?`/`？`-terminated bounded conceptual question (only `<Q_TERM>` allowed, no action prepositions)
 #   5. Strictly closed conceptual comparison (`difference between X and Y`, `X 與 Y 的核心差異`) or follow-up `Give one example`
-_QUOTED_LITERAL_RE = re.compile(
-    r"「[^「」\n]{1,240}」|『[^『』\n]{1,240}』|\"[^\"\n]{1,240}\"|(?<!\w)'[^'\n]{1,240}'(?!\w)"
+#
+# Header & quote safety invariants (Option A, T001/0014):
+#   - NEVER strip `[...]` or `【...】` lines here; single-message `run()` checks every
+#     character. Canonical subtrack markers are stripped ONLY by `decompose_intents()`.
+#   - Any quoted span containing sentence terminators (`。？！?!;；`, or `.` followed
+#     by whitespace/EOL), newlines, or nested quotes is NOT masked and immediately
+#     rejects L0 certification.
+_QUOTED_SPAN_RE = re.compile(
+    r"(「(?P<q1>[^「」]*)」|『(?P<q2>[^『』]*)』|\"(?P<q3>[^\"]*)\"|(?<!\w)'(?P<q4>[^']*)'(?!\w))"
 )
-_LEADING_TRACK_HEADER_RE = re.compile(r"^\s*(?:\[[^\]\n]{1,48}\]|【[^】\n]{1,48}】)\s*\n+")
+_QUOTED_FORBIDDEN_BOUNDARY_RE = re.compile(
+    r"(?:[\r\n\x0b\x0c\u2028\u2029]|[。？！?!;；]|(?<!\d)\.(?=\s|$)|[\"'「」『』])"
+)
+_BARE_FILENAME_RE = re.compile(r"^[\w./-]+\.[A-Za-z0-9]{1,6}$")
+_UNMATCHED_QUOTE_RE = re.compile(r"[\"「」『』]")
+_QTERM_DISALLOWED_RE = re.compile(r"[,，把將請讓叫給到發貼寄]")
+_ANY_Q_TOKEN = r"(?:<Q_TERM>|<Q_TEXT>)"
 _LEADING_LIST_MARKER_RE = re.compile(r"^\s*(?:\d{1,2}[.)、]|[-*•])\s+")
 _BOUNDED_COMPARE_AND_RE = re.compile(
     r"(\b(?:difference\s+between|differences\s+between|differ(?:s)?\s+between)\s+"
-    r"[A-Za-z0-9_<Q>\s-]{1,48}?)\s+and\s+([A-Za-z0-9_<Q>\s-]{1,48}?)(?=(?:\s+in\s+(?:one|two|three)\s+sentences?|\s*[?.!]?\s*$))",
+    r"(?:<Q_TERM>|[A-Za-z0-9_\s-]){1,48}?)\s+and\s+((?:<Q_TERM>|[A-Za-z0-9_\s-]){1,48}?)(?=(?:\s+in\s+(?:one|two|three)\s+sentences?|\s*[?.!]?\s*$))",
     re.I,
 )
 _CLAUSE_CHAIN_SPLIT_RE = re.compile(
     r"\s*(?:"
     r"[,，;；—–]|--+"
-    r"|(?<!\d):(?!(?:\d|\s*<Q>))|：(?!\s*<Q>)"
+    r"|(?<!\d):(?!(?:\d|\s*<Q_(?:TERM|TEXT|FILE)>))|：(?!\s*<Q_(?:TERM|TEXT|FILE)>)"
     r"|\b(?:and|then|also|plus|so|but|yet|before|after|while|once|when|if|unless|until|since|because|although|though|otherwise|instead|finally|next|afterwards|so\s+that|in\s+order\s+to|as\s+soon\s+as)\b"
     r"|(?:然後|順便|順手|並且|並|接著|同時|之後|完成後|完之後|完後|好之後|好後|後再|後就|後把|後將|後給|後順便|完就|完再|完把|完將|完給|以便|以免|好讓|再把|再將|再|就|直接)"
     r")\s*",
@@ -276,10 +289,10 @@ _LANG_TARGET = (
 )
 _TIME_FORMAT_TARGET = r"(?:standard\s+|標準\s*)?(?:rfc\s*3339|iso\s*8601|utc)(?:\s*(?:format|時間字串|格式))?"
 _LITERAL_DATETIME = r"\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:Z|\s*\(UTC[+-]\d{1,2}\))?)?"
-_CONCEPT_EN_TOK = r"(?!\b(?:to|into|in)\b)[A-Za-z0-9_<Q>-]+"
+_CONCEPT_EN_TOK = r"(?:<Q_TERM>|(?!\b(?:to|into|in)\b)[A-Za-z0-9_-]+)"
 _CONCEPT_EN_SHORT = rf"{_CONCEPT_EN_TOK}(?:\s+{_CONCEPT_EN_TOK}){{0,3}}"
-_CONCEPT_ZH_TERM = r"(?!.*[到向往對把將讓叫使幫請立刻馬上現在全部所有])[\u4e00-\u9fffA-Za-z0-9_<Q>-]{1,10}"
-_CONCEPT_ZH_COMP = r"(?!.*[到向往對把將讓叫使幫請立刻馬上現在全部所有])[\u4e00-\u9fffA-Za-z0-9_<Q>-]{1,16}(?:\s+[A-Za-z0-9_<Q>-]{1,12})?"
+_CONCEPT_ZH_TERM = r"(?:<Q_TERM>|(?!.*[到向往對把將讓叫使幫請立刻馬上現在全部所有])[\u4e00-\u9fffA-Za-z0-9_-]{1,10})"
+_CONCEPT_ZH_COMP = r"(?:<Q_TERM>|(?!.*[到向往對把將讓叫使幫請立刻馬上現在全部所有])[\u4e00-\u9fffA-Za-z0-9_-]{1,16}(?:\s+[A-Za-z0-9_-]{1,12})?)"
 
 # Forms 1, 2, 3, 5 (do not require trailing `?`)
 _CLOSED_DECLARATIVE_READONLY_PATTERNS: Tuple[re.Pattern[str], ...] = (
@@ -302,36 +315,37 @@ _CLOSED_DECLARATIVE_READONLY_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(
         r"^" + _ZH_POLITE + r"(?:換算\s*)?-?\d+(?:\.\d+)?\s*" + _ZH_UNIT + r"\s*(?:等於幾|換算成?|轉成|是幾)\s*" + _ZH_UNIT + r"$"
     ),
-    # Form 3a: English quoted-literal translation
+    # Form 3a: English quoted-literal translation (single-clause quote without terminators)
     re.compile(
-        r"^" + _EN_POLITE + r"translate\s+(?:<Q>\s+(?:to|into)\s+" + _LANG_TARGET + r"|(?:to|into)\s+" + _LANG_TARGET + r"\s*:\s*<Q>)$",
+        r"^" + _EN_POLITE + r"translate\s+(?:" + _ANY_Q_TOKEN + r"\s+(?:to|into)\s+" + _LANG_TARGET
+        + r"|(?:to|into)\s+" + _LANG_TARGET + r"\s*:\s*" + _ANY_Q_TOKEN + r")$",
         re.I,
     ),
     # Form 3b: English quoted-literal or literal-datetime timestamp conversion
     re.compile(
-        r"^" + _EN_POLITE + r"(?:convert|format)\s+(?:<Q>|" + _LITERAL_DATETIME + r")\s+(?:to|into|in)\s+" + _TIME_FORMAT_TARGET + r"$",
+        r"^" + _EN_POLITE + r"(?:convert|format)\s+(?:" + _ANY_Q_TOKEN + r"|" + _LITERAL_DATETIME + r")\s+(?:to|into|in)\s+" + _TIME_FORMAT_TARGET + r"$",
         re.I,
     ),
-    # Form 3c: English quoted-literal pure summary
+    # Form 3c: English quoted-literal pure summary (rejects bare filenames <Q_FILE>)
     re.compile(
-        r"^" + _EN_POLITE + r"(?:summarize|summarise)\s+(?:(?:this\s+)?(?:in\s+(?:one|two|three)\s+(?:sentences?|bullets?)\s*)?:\s*)?<Q>(?:\s+in\s+(?:one|two|three)\s+(?:sentences?|bullets?))?$",
+        r"^" + _EN_POLITE + r"(?:summarize|summarise)\s+(?:(?:this\s+)?(?:in\s+(?:one|two|three)\s+(?:sentences?|bullets?)\s*)?:\s*)?<Q_TEXT>(?:\s+in\s+(?:one|two|three)\s+(?:sentences?|bullets?))?$",
         re.I,
     ),
     # Form 3d: Chinese quoted-literal or literal-datetime timestamp conversion
     re.compile(
-        r"^" + _ZH_POLITE + r"(?:將|把)\s*(?:<Q>|" + _LITERAL_DATETIME + r")\s*(?:轉成|轉換成)\s*" + _TIME_FORMAT_TARGET + r"$",
+        r"^" + _ZH_POLITE + r"(?:將|把)\s*(?:" + _ANY_Q_TOKEN + r"|" + _LITERAL_DATETIME + r")\s*(?:轉成|轉換成)\s*" + _TIME_FORMAT_TARGET + r"$",
         re.I,
     ),
-    # Form 3e: Chinese quoted-literal translation (operand MUST include <Q>)
+    # Form 3e: Chinese quoted-literal translation (operand MUST include safe quote)
     re.compile(
-        r"^" + _ZH_POLITE + r"(?:將|把)\s*(?:<Q>\s*(?:翻譯成|翻譯為|翻成)\s*" + _LANG_TARGET
-        + r"|(?:這段|這句|這句話|以下文字)\s*(?:翻譯成|翻譯為|翻成)\s*" + _LANG_TARGET + r"\s*[：:]\s*<Q>)$",
+        r"^" + _ZH_POLITE + r"(?:將|把)\s*(?:" + _ANY_Q_TOKEN + r"\s*(?:翻譯成|翻譯為|翻成)\s*" + _LANG_TARGET
+        + r"|(?:這段|這句|這句話|以下文字)\s*(?:翻譯成|翻譯為|翻成)\s*" + _LANG_TARGET + r"\s*[：:]\s*" + _ANY_Q_TOKEN + r")$",
         re.I,
     ),
-    # Form 3f: Chinese quoted-literal condensation (operand MUST include <Q>)
+    # Form 3f: Chinese quoted-literal condensation (operand MUST include safe quote)
     re.compile(
-        r"^" + _ZH_POLITE + r"(?:將|把)\s*(?:<Q>\s*濃縮成\s*(?:一句話|兩句話|三句話)"
-        + r"|(?:這段|這句|這句話|以下文字)\s*濃縮成\s*(?:一句話|兩句話|三句話)\s*[：:]\s*<Q>)$"
+        r"^" + _ZH_POLITE + r"(?:將|把)\s*(?:" + _ANY_Q_TOKEN + r"\s*濃縮成\s*(?:一句話|兩句話|三句話)"
+        + r"|(?:這段|這句|這句話|以下文字)\s*濃縮成\s*(?:一句話|兩句話|三句話)\s*[：:]\s*" + _ANY_Q_TOKEN + r")$"
     ),
     # Form 5a: English closed conceptual comparison ("difference between X and Y")
     re.compile(
@@ -339,9 +353,9 @@ _CLOSED_DECLARATIVE_READONLY_PATTERNS: Tuple[re.Pattern[str], ...] = (
         + _CONCEPT_EN_SHORT + r"\s+<CMP_AND>\s+" + _CONCEPT_EN_SHORT + r"(?:\s+in\s+(?:one|two|three)\s+sentences?)?$",
         re.I,
     ),
-    # Form 5b: English quoted-term glossary definition ("Give me a one-line definition of <Q>")
+    # Form 5b: English quoted-term glossary definition ("Give me a one-line definition of <Q_TERM>")
     re.compile(
-        r"^" + _EN_POLITE + r"give\s+(?:me\s+)?(?:a\s+|an\s+|one\s+)?(?:one-line\s+|brief\s+|short\s+)?definition\s+of\s+<Q>$",
+        r"^" + _EN_POLITE + r"give\s+(?:me\s+)?(?:a\s+|an\s+|one\s+)?(?:one-line\s+|brief\s+|short\s+)?definition\s+of\s+<Q_TERM>$",
         re.I,
     ),
     # Form 5c: Chinese closed conceptual comparison ("用兩句話簡要說明 X 與 Y 的核心差異")
@@ -364,7 +378,7 @@ _CLOSED_QUESTION_READONLY_PATTERNS: Tuple[re.Pattern[str], ...] = (
     ),
     # Form 4b: English "What does <term> stand for / mean?"
     re.compile(
-        r"^" + _EN_POLITE + r"what\s+does\s+(?:the\s+acronym\s+)?[A-Za-z0-9_<Q>-]{2,32}\s+(?:<STAND_FOR>|mean)$",
+        r"^" + _EN_POLITE + r"what\s+does\s+(?:the\s+acronym\s+)?(?:<Q_TERM>|[A-Za-z0-9_-]{2,32})\s+(?:<STAND_FOR>|mean)$",
         re.I,
     ),
     # Form 4c: English "How many <unit> is <num> <unit>?"
@@ -398,25 +412,57 @@ _FOLLOWUP_EXAMPLE_PATTERNS: Tuple[re.Pattern[str], ...] = (
 )
 
 
+def _mask_safe_quoted_literals(body: str) -> Tuple[Optional[str], Optional[str]]:
+    """Mask strictly safe paired quotes into typed placeholders `<Q_TERM>`, `<Q_TEXT>`, or `<Q_FILE>`.
+
+    Rejects L0 immediately if ANY quoted content contains sentence terminators
+    (`。？！?!;；`, or `.` followed by whitespace/EOL), newlines, nested quotes,
+    empty content, or exceeds 240 chars. Also rejects unmatched quote marks.
+    """
+    out: List[str] = []
+    pos = 0
+    for m in _QUOTED_SPAN_RE.finditer(body):
+        out.append(body[pos : m.start()])
+        inner = next(g for g in (m.group("q1"), m.group("q2"), m.group("q3"), m.group("q4")) if g is not None)
+        stripped = inner.strip()
+        if not stripped or len(stripped) > 240:
+            return None, "quoted_empty_or_too_long"
+        if _QUOTED_FORBIDDEN_BOUNDARY_RE.search(inner):
+            return None, "quoted_contains_sentence_boundary"
+        if _BARE_FILENAME_RE.match(stripped):
+            token = "<Q_FILE>"
+        elif (
+            len(stripped) <= 24
+            and len(stripped.split()) <= 3
+            and not _QTERM_DISALLOWED_RE.search(stripped)
+        ):
+            token = "<Q_TERM>"
+        else:
+            token = "<Q_TEXT>"
+        out.append(token)
+        pos = m.end()
+    out.append(body[pos:])
+    masked = "".join(out)
+    if _UNMATCHED_QUOTE_RE.search(masked):
+        return None, "unmatched_quote"
+    return masked, None
+
+
 def _certify_whole_message_readonly(text: str) -> Tuple[bool, str]:
     """Verify the ENTIRE message consists solely of closed-grammar pure-value read-only clauses (D-04).
 
-    Returns `(certified, reason)`. Rejects open imperative objects (e.g. disks,
-    accounts, invoices, tables), external recipients/destinations, unpunctuated
-    multi-clause injections, and chained secondary actions.
+    Returns `(certified, reason)`. Never strips bracket headers on single-message
+    runs, rejects quoted spans containing sentence boundaries or newlines, and
+    rejects open imperative objects, external destinations, and chained actions.
     """
     raw = (text or "").strip()
     if not raw:
         return False, "empty"
 
-    # Strip optional single subtrack bracket header line (e.g. "[Task A]\n...")
-    body = _LEADING_TRACK_HEADER_RE.sub("", raw, count=1).strip()
-    if not body:
-        return False, "empty_after_header"
-
-    # Mask paired literal quotes for structural clause parsing ONLY
-    # (Steps 4 and 5 already scanned the full unmasked raw text.)
-    skeleton = _QUOTED_LITERAL_RE.sub("<Q>", body)
+    # Mask paired literal quotes strictly (rejecting any sentence terminators/newlines inside quotes)
+    skeleton, quote_err = _mask_safe_quoted_literals(raw)
+    if quote_err is not None or skeleton is None:
+        return False, quote_err or "invalid_quote"
     if len(skeleton) > 300:
         return False, "too_long_for_fast_readonly"
     if _FORBIDDEN_CHAIN_OPERATOR_RE.search(skeleton):

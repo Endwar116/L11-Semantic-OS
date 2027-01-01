@@ -45,13 +45,15 @@ _CONSTRAINT_PATTERNS = (
     re.compile(r"(?:不依賴|不要|不可|禁止|必須|只能|獨立|拆合|凍結)[^，。；\n]{0,40}"),
 )
 
-# Explicit independent subtrack headers (e.g. `[子任務 A｜低重力]`, `[Subtask 1]`, `Subtask B:`, `## 子任務 A`)
+# Explicit independent subtrack headers (closed vocabulary ONLY, e.g. `[子任務 A｜低重力]`, `[Task A]`, `Subtask 1:`)
+# Free-text payloads inside brackets (e.g. `[Reformat disk2]`) are NEVER matched or stripped.
+_CANONICAL_TRACK_TAG = r"(?:低重力|高重力|高風險|高重力＋高風險|高重力\+高風險|low|high)"
 _EXPLICIT_SUBTRACK_HEADER_RE = re.compile(
     r"(?m)^[ \t]*(?:"
-    r"\[(?:子任務|子軌|任務|Subtask|Task|Track|Part)\s*[A-Za-z0-9][^\]]*\]"
-    r"|【(?:子任務|子軌|任務)\s*[A-Za-z0-9][^】]*】"
-    r"|#{1,4}\s+(?:子任務|子軌|Subtask|Task|Track|Part)\s*[A-Za-z0-9][^\n]*"
-    r"|(?:Subtask|Task|Track|Part|子任務|子軌)\s*[A-Za-z0-9][^\n:：]{0,40}[:：]"
+    r"\[(?:子任務|子軌|任務|Subtask|Subtrack|Task|Track|Part)\s*[A-Za-z0-9]{1,3}(?:\s*[｜|]\s*" + _CANONICAL_TRACK_TAG + r")?\]"
+    r"|【(?:子任務|子軌|任務)\s*[A-Za-z0-9]{1,3}(?:\s*[｜|]\s*" + _CANONICAL_TRACK_TAG + r")?】"
+    r"|#{1,4}\s+(?:子任務|子軌|Subtask|Subtrack|Task|Track|Part)\s*[A-Za-z0-9]{1,3}(?:\s*[｜|]\s*" + _CANONICAL_TRACK_TAG + r")?"
+    r"|(?:Subtask|Subtrack|Task|Track|Part|子任務|子軌)\s*[A-Za-z0-9]{1,3}\s*[:：]"
     r")[ \t]*$",
     re.I,
 )
@@ -182,9 +184,9 @@ def decompose_intents(
     shared_preamble = raw[: matches[0].start()].strip()
     raw_chunks: List[tuple[str, str]] = []
     for idx, m in enumerate(matches):
-        start = m.start()
+        body_start = m.end() if explicit_headers else m.start()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
-        chunk_text = raw[start:end].strip()
+        chunk_text = raw[body_start:end].strip()
         label = m.group(0).strip().strip("[]【】#:： ")
         raw_chunks.append((label or f"subtrack-{idx + 1}", chunk_text))
 
